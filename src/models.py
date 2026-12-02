@@ -2,8 +2,18 @@ from abc import ABC, abstractmethod
 from enum import Enum
 import uuid
 
-Status = Enum("Status", ["ACTIVE", "FROZEN", "CLOSED"])
-Currency = Enum("Currency", ["RUB", "USD", "EUR", "KZT", "CNY"])
+class Status(Enum):
+    ACTIVE = "ACTIVE"
+    FROZEN = "FROZEN"
+    CLOSED = "CLOSED"
+
+
+class Currency(Enum):
+    RUB = "RUB"
+    USD = "USD"
+    EUR = "EUR"
+    KZT = "KZT"
+    CNY = "CNY"
 
 class AccountFrozenError(Exception):
   pass
