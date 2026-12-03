@@ -121,3 +121,60 @@ class BankAccount(AbstractAccount):
           f"Status: {info['status']}\n"
           f"Balance: {info['balance']} {info['currency']}"
       )
+
+class SavingsAccount(BankAccount):
+  def __init__(
+    self,
+    owner: dict,
+    account_id: str | None = None,
+    balance: float = 0.0,
+    status: Status = Status.ACTIVE,
+    currency: Currency = Currency.USD,
+    min_balance: float = 100.0,
+    interest_rate: float = 0.06, # Annual rate as a decimal fraction (0.06 = 6%)
+  ) -> None:
+    if min_balance <= 0:
+      raise InvalidOperationError("Minimum balance must be greater than zero.")
+    if interest_rate <= 0:
+      raise InvalidOperationError("Interest rate must be greater than zero.")
+    super().__init__(
+      account_id=account_id,
+      owner=owner,
+      balance=balance,
+      status=status,
+      currency=currency,
+    )
+    self.min_balance = min_balance
+    self.interest_rate = interest_rate
+
+  def apply_monthly_interest(self) -> None:
+    if self.status == Status.CLOSED:
+      raise AccountClosedError("Account is closed; interest cannot be applied.")
+    if self.status == Status.FROZEN:
+      raise AccountFrozenError("Account is frozen; interest cannot be applied.")
+    if self._balance <= 0:
+      raise InvalidOperationError("Balance must be greater than zero to apply interest.")
+    monthly_rate = self.interest_rate / 12
+    self._balance = round(self._balance + (self._balance * monthly_rate), 2)
+
+  def withdraw(self, amount: float) -> None:
+    if self._balance - amount <= self.min_balance:
+      raise InsufficientFundsError(
+                  f"Balance cannot fall below minimum balance ({self.min_balance})."
+              )
+    super().withdraw(amount)
+
+  def get_account_info(self) -> dict:
+    info = super().get_account_info()
+    info["min_balance"] = self.min_balance
+    info["interest_rate"] = self.interest_rate
+    return info
+
+  def __str__(self) -> str:
+    base_str = super().__str__()
+    rate_percent = round(self.interest_rate * 100, 2)
+    return (
+        f"{base_str}\n"
+        f"Min balance: {self.min_balance}\n"
+        f"Interest rate: {rate_percent}%"
+    )
