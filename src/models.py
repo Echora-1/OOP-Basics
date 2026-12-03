@@ -178,3 +178,71 @@ class SavingsAccount(BankAccount):
         f"Min balance: {self.min_balance}\n"
         f"Interest rate: {rate_percent}%"
     )
+
+
+class PremiumAccount(BankAccount):
+  def __init__(
+    self,
+    owner: dict,
+    account_id: str | None = None,
+    balance: float = 0.0,
+    status: Status = Status.ACTIVE,
+    currency: Currency = Currency.USD,
+    withdrawal_limit: float = 10000.0,
+    overdraft_limit: float = 100.0,
+    fee_rate: float = 0.01, # Decimal fraction (0.01 = 1%)
+  ) -> None:
+    if withdrawal_limit <= 0:
+      raise InvalidOperationError("Withdrawal limit must be greater than zero.")
+    if overdraft_limit < 0:
+      raise InvalidOperationError("Overdraft limit must not be negative.")
+    if fee_rate < 0:
+      raise InvalidOperationError("Fee rate must not be negative.")
+    super().__init__(
+      account_id=account_id,
+      owner=owner,
+      balance=balance,
+      status=status,
+      currency=currency,
+    )
+    self.withdrawal_limit = withdrawal_limit
+    self.overdraft_limit = overdraft_limit
+    self.fee_rate = fee_rate
+
+  def withdraw(self, amount: float) -> None:
+    if self.status == Status.CLOSED:
+      raise AccountClosedError("Account is closed; withdrawal is not allowed.")
+    if self.status == Status.FROZEN:
+      raise AccountFrozenError("Account is frozen; withdrawal is not allowed.")
+    if amount <= 0:
+      raise InvalidOperationError("Withdrawal amount must be greater than zero.")
+    if amount > self.withdrawal_limit:
+      raise InvalidOperationError(
+        f"Withdrawal amount ({amount}) exceeds withdrawal limit ({self.withdrawal_limit})."
+      )
+
+    fee = round(amount * self.fee_rate, 2)
+    total_withdrawal = round(amount + fee, 2)
+
+    if self._balance - total_withdrawal < -self.overdraft_limit:
+      raise InsufficientFundsError(
+        f"Insufficient funds including overdraft limit ({self.overdraft_limit})."
+      )
+    self._balance = round(self._balance - total_withdrawal, 2)
+
+  def get_account_info(self) -> dict:
+    info = super().get_account_info()
+    info["withdrawal_limit"] = self.withdrawal_limit
+    info["overdraft_limit"] = self.overdraft_limit
+    info["fee_rate"] = self.fee_rate
+    return info
+
+  def __str__(self) -> str:
+    base_str = super().__str__()
+    fee_percent = round(self.fee_rate * 100, 2)
+    return (
+        f"{base_str}\n"
+        f"Withdrawal limit: {self.withdrawal_limit}\n"
+        f"Overdraft limit: {self.overdraft_limit}\n"
+        f"Fee rate: {fee_percent}%"
+    )
