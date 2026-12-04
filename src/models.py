@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import TypeVar
 import uuid
+import math
 
 class Status(Enum):
     ACTIVE = "ACTIVE"
@@ -56,6 +57,34 @@ def _coerce_enum(value: object, enum_cls: type[EnumT], field_name: str) -> EnumT
 
   raise InvalidOperationError(f"Unsupported {field_name}: {value!r}.")
 
+def _coerce_finite_number(
+  value: object,
+  field_name: str,
+  *,
+  allow_zero: bool = True
+) -> float:
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    raise InvalidOperationError(
+      f"Invalid {field_name}: expected int or float, got {type(value).__name__}."
+    )
+
+  number = float(value)
+
+  if not math.isfinite(number):
+    raise InvalidOperationError(
+      f"Invalid {field_name}: value must be a finite number, got {value!r}."
+    )
+
+  if allow_zero:
+    if number < 0:
+      raise InvalidOperationError(f"Invalid {field_name}: cannot be negative.")
+  else:
+    if number <= 0:
+      raise InvalidOperationError(f"Invalid {field_name}: must be greater than zero.")
+
+  return number
+
+
 
 class AbstractAccount(ABC):
   def __init__(
@@ -94,17 +123,14 @@ class BankAccount(AbstractAccount):
   ) -> None:
     if not owner:
       raise InvalidOperationError("Owner data must not be empty.")
-    if balance < 0:
-      raise InvalidOperationError("Initial balance cannot be negative.")
-
     account_id = account_id if account_id else uuid.uuid4().hex[:8]
     normalized_status = _coerce_enum(status, Status, "status")
     normalized_currency = _coerce_enum(currency, Currency, "currency")
-
+    normalized_balance = _coerce_finite_number(balance, "balance")
     super().__init__(
       account_id=account_id,
       owner=owner,
-      balance=balance,
+      balance=normalized_balance,
       status=normalized_status
     )
     self.currency = normalized_currency
@@ -114,20 +140,19 @@ class BankAccount(AbstractAccount):
       raise AccountClosedError("Account is closed; deposit is not allowed.")
     if self.status == Status.FROZEN:
       raise AccountFrozenError("Account is frozen; deposit is not allowed.")
-    if amount <= 0:
-      raise InvalidOperationError("Deposit amount must be greater than zero.")
-    self._balance += amount
+    normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
+
+    self._balance += normalized_amount
 
   def withdraw(self, amount: float) -> None:
     if self.status == Status.CLOSED:
       raise AccountClosedError("Account is closed; withdrawal is not allowed.")
     if self.status == Status.FROZEN:
       raise AccountFrozenError("Account is frozen; withdrawal is not allowed.")
-    if amount <= 0:
-      raise InvalidOperationError("Withdrawal amount must be greater than zero.")
-    if amount > self._balance:
+    normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
+    if normalized_amount > self._balance:
       raise InsufficientFundsError("Insufficient funds for withdrawal.")
-    self._balance -= amount
+    self._balance -= normalized_amount
 
   def get_account_info(self) -> dict:
     return {
@@ -162,10 +187,8 @@ class SavingsAccount(BankAccount):
     min_balance: float = 100.0,
     interest_monthly_rate: float = 0.005, # Monthly rate as a decimal fraction (0.005 = 0.5%)
   ) -> None:
-    if min_balance <= 0:
-      raise InvalidOperationError("Minimum balance must be greater than zero.")
-    if interest_monthly_rate <= 0:
-      raise InvalidOperationError("Interest rate must be greater than zero.")
+    normalized_min_balance = _coerce_finite_number(min_balance, "min_balance", allow_zero=False)
+    normalized_interest_monthly_rate = _coerce_finite_number(interest_monthly_rate, "interest_monthly_rate", allow_zero=False)
     super().__init__(
       account_id=account_id,
       owner=owner,
@@ -173,8 +196,8 @@ class SavingsAccount(BankAccount):
       status=status,
       currency=currency,
     )
-    self.min_balance = min_balance
-    self.interest_monthly_rate = interest_monthly_rate
+    self.min_balance = normalized_min_balance
+    self.interest_monthly_rate = normalized_interest_monthly_rate
 
   def apply_monthly_interest(self) -> None:
     if self.status == Status.CLOSED:
@@ -186,11 +209,12 @@ class SavingsAccount(BankAccount):
     self._balance = round(self._balance + (self._balance * self.interest_monthly_rate), 2)
 
   def withdraw(self, amount: float) -> None:
-    if self._balance - amount < self.min_balance:
+    normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
+    if self._balance - normalized_amount < self.min_balance:
       raise InsufficientFundsError(
                   f"Balance cannot fall below minimum balance ({self.min_balance})."
               )
-    super().withdraw(amount)
+    super().withdraw(normalized_amount)
 
   def get_account_info(self) -> dict:
     info = super().get_account_info()
@@ -220,12 +244,10 @@ class PremiumAccount(BankAccount):
     overdraft_limit: float = 100.0,
     fee_rate: float = 0.01, # Decimal fraction (0.01 = 1%)
   ) -> None:
-    if withdrawal_limit <= 0:
-      raise InvalidOperationError("Withdrawal limit must be greater than zero.")
-    if overdraft_limit < 0:
-      raise InvalidOperationError("Overdraft limit must not be negative.")
-    if fee_rate < 0:
-      raise InvalidOperationError("Fee rate must not be negative.")
+    normalized_withdrawal_limit = _coerce_finite_number(withdrawal_limit, "withdrawal_limit", allow_zero=False)
+    normalized_overdraft_limit = _coerce_finite_number(overdraft_limit, "overdraft_limit")
+    normalized_fee_rate = _coerce_finite_number(fee_rate, "fee_rate")
+
     super().__init__(
       account_id=account_id,
       owner=owner,
@@ -233,24 +255,25 @@ class PremiumAccount(BankAccount):
       status=status,
       currency=currency,
     )
-    self.withdrawal_limit = withdrawal_limit
-    self.overdraft_limit = overdraft_limit
-    self.fee_rate = fee_rate
+    self.withdrawal_limit = normalized_withdrawal_limit
+    self.overdraft_limit = normalized_overdraft_limit
+    self.fee_rate = normalized_fee_rate
 
   def withdraw(self, amount: float) -> None:
     if self.status == Status.CLOSED:
       raise AccountClosedError("Account is closed; withdrawal is not allowed.")
     if self.status == Status.FROZEN:
       raise AccountFrozenError("Account is frozen; withdrawal is not allowed.")
-    if amount <= 0:
-      raise InvalidOperationError("Withdrawal amount must be greater than zero.")
-    if amount > self.withdrawal_limit:
+
+    normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
+
+    if normalized_amount > self.withdrawal_limit:
       raise InvalidOperationError(
-        f"Withdrawal amount ({amount}) exceeds withdrawal limit ({self.withdrawal_limit})."
+        f"Withdrawal amount ({normalized_amount}) exceeds withdrawal limit ({self.withdrawal_limit})."
       )
 
-    fee = round(amount * self.fee_rate, 2)
-    total_withdrawal = round(amount + fee, 2)
+    fee = round(normalized_amount * self.fee_rate, 2)
+    total_withdrawal = round(normalized_amount + fee, 2)
 
     if self._balance - total_withdrawal < -self.overdraft_limit:
       raise InsufficientFundsError(
