@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from enum import Enum
+from typing import TypeVar
 import uuid
 
 class Status(Enum):
@@ -29,6 +30,31 @@ class InvalidOperationError(Exception):
 
 class InsufficientFundsError(Exception):
   pass
+
+EnumT = TypeVar("EnumT", bound=Enum)
+
+def _coerce_enum(value: object, enum_cls: type[EnumT], field_name: str) -> EnumT:
+  if isinstance(value, enum_cls):
+    return value
+
+  if not isinstance(value, str):
+    raise InvalidOperationError(
+        f"Invalid {field_name}: expected {enum_cls.__name__} or str, got {type(value).__name__}."
+    )
+
+  cleaned = value.strip()
+
+  for candidate in (cleaned, cleaned.upper()):
+    if not candidate:
+      continue
+    if candidate in enum_cls.__members__:
+      return enum_cls[candidate]
+    try:
+      return enum_cls(candidate)
+    except ValueError:
+       continue
+
+  raise InvalidOperationError(f"Unsupported {field_name}: {value!r}.")
 
 
 class AbstractAccount(ABC):
@@ -63,8 +89,8 @@ class BankAccount(AbstractAccount):
     owner: dict,
     account_id: str | None = None,
     balance: float = 0.0,
-    status: Status = Status.ACTIVE,
-    currency: Currency = Currency.USD
+    status: Status | str = Status.ACTIVE,
+    currency: Currency | str = Currency.USD
   ) -> None:
     if not owner:
       raise InvalidOperationError("Owner data must not be empty.")
@@ -72,13 +98,16 @@ class BankAccount(AbstractAccount):
       raise InvalidOperationError("Initial balance cannot be negative.")
 
     account_id = account_id if account_id else uuid.uuid4().hex[:8]
+    normalized_status = _coerce_enum(status, Status, "status")
+    normalized_currency = _coerce_enum(currency, Currency, "currency")
+
     super().__init__(
       account_id=account_id,
       owner=owner,
       balance=balance,
-      status=status
+      status=normalized_status
     )
-    self.currency = currency
+    self.currency = normalized_currency
 
   def deposit(self, amount: float) -> None:
     if self.status == Status.CLOSED:
@@ -128,14 +157,14 @@ class SavingsAccount(BankAccount):
     owner: dict,
     account_id: str | None = None,
     balance: float = 0.0,
-    status: Status = Status.ACTIVE,
-    currency: Currency = Currency.USD,
+    status: Status | str = Status.ACTIVE,
+    currency: Currency | str = Currency.USD,
     min_balance: float = 100.0,
-    interest_rate: float = 0.06, # Annual rate as a decimal fraction (0.06 = 6%)
+    interest_monthly_rate: float = 0.005, # Monthly rate as a decimal fraction (0.005 = 0.5%)
   ) -> None:
     if min_balance <= 0:
       raise InvalidOperationError("Minimum balance must be greater than zero.")
-    if interest_rate <= 0:
+    if interest_monthly_rate <= 0:
       raise InvalidOperationError("Interest rate must be greater than zero.")
     super().__init__(
       account_id=account_id,
@@ -145,7 +174,7 @@ class SavingsAccount(BankAccount):
       currency=currency,
     )
     self.min_balance = min_balance
-    self.interest_rate = interest_rate
+    self.interest_monthly_rate = interest_monthly_rate
 
   def apply_monthly_interest(self) -> None:
     if self.status == Status.CLOSED:
@@ -154,11 +183,10 @@ class SavingsAccount(BankAccount):
       raise AccountFrozenError("Account is frozen; interest cannot be applied.")
     if self._balance <= 0:
       raise InvalidOperationError("Balance must be greater than zero to apply interest.")
-    monthly_rate = self.interest_rate / 12
-    self._balance = round(self._balance + (self._balance * monthly_rate), 2)
+    self._balance = round(self._balance + (self._balance * self.interest_monthly_rate), 2)
 
   def withdraw(self, amount: float) -> None:
-    if self._balance - amount <= self.min_balance:
+    if self._balance - amount < self.min_balance:
       raise InsufficientFundsError(
                   f"Balance cannot fall below minimum balance ({self.min_balance})."
               )
@@ -167,16 +195,16 @@ class SavingsAccount(BankAccount):
   def get_account_info(self) -> dict:
     info = super().get_account_info()
     info["min_balance"] = self.min_balance
-    info["interest_rate"] = self.interest_rate
+    info["interest_monthly_rate"] = self.interest_monthly_rate
     return info
 
   def __str__(self) -> str:
     base_str = super().__str__()
-    rate_percent = round(self.interest_rate * 100, 2)
+    monthly_rate_percent = round(self.interest_monthly_rate * 100, 2)
     return (
         f"{base_str}\n"
         f"Min balance: {self.min_balance}\n"
-        f"Interest rate: {rate_percent}%"
+        f"Interest monthly rate: {monthly_rate_percent}%"
     )
 
 
@@ -186,8 +214,8 @@ class PremiumAccount(BankAccount):
     owner: dict,
     account_id: str | None = None,
     balance: float = 0.0,
-    status: Status = Status.ACTIVE,
-    currency: Currency = Currency.USD,
+    status: Status| str = Status.ACTIVE,
+    currency: Currency | str = Currency.USD,
     withdrawal_limit: float = 10000.0,
     overdraft_limit: float = 100.0,
     fee_rate: float = 0.01, # Decimal fraction (0.01 = 1%)
