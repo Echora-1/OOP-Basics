@@ -84,7 +84,21 @@ def _coerce_finite_number(
 
   return number
 
+def _normolalize_owner(owner: object) -> dict:
+  if not isinstance(owner, dict):
+    raise InvalidOperationError(
+      f"Invalid owner: expected dict, got {type(owner).__name__}."
+    )
 
+  normalized = dict(owner)
+  for field in ("first_name", "last_name"):
+    raw_value = normalized[field]
+    if not isinstance(raw_value, str) or not raw_value.strip():
+      raise InvalidOperationError(
+        f"Invalid owner: '{field}' must be a non-empty string."
+      )
+    normalized[field] = raw_value.strip()
+  return normalized
 
 class AbstractAccount(ABC):
   def __init__(
@@ -124,12 +138,13 @@ class BankAccount(AbstractAccount):
     if not owner:
       raise InvalidOperationError("Owner data must not be empty.")
     account_id = account_id if account_id else uuid.uuid4().hex[:8]
+    normalized_owner = _normolalize_owner(owner)
     normalized_status = _coerce_enum(status, Status, "status")
     normalized_currency = _coerce_enum(currency, Currency, "currency")
     normalized_balance = _coerce_finite_number(balance, "balance")
     super().__init__(
       account_id=account_id,
-      owner=owner,
+      owner=normalized_owner,
       balance=normalized_balance,
       status=normalized_status
     )
