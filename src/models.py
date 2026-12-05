@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import TypeVar
+from datetime import date, datetime
 import uuid
 import math
 
@@ -84,27 +85,195 @@ def _coerce_finite_number(
 
   return number
 
-def _normolalize_owner(owner: object) -> dict:
-  if not isinstance(owner, dict):
+class ClientStatus(Enum):
+    ACTIVE = "ACTIVE"
+    BLOCKED = "BLOCKED"
+
+def _normalize_non_empty_str(value: object, field_name: str) -> str:
+  if not isinstance(value, str):
     raise InvalidOperationError(
-      f"Invalid owner: expected dict, got {type(owner).__name__}."
+        f"Invalid {field_name}: expected str, got {type(value).__name__}."
+    )
+  cleaned = value.strip()
+  if not cleaned:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: must be a non-empty string."
+    )
+  return cleaned
+
+def _normalize_optional_str(value: object, field_name: str) -> str | None:
+  if value is None:
+    return None
+
+  if not isinstance(value, str):
+    raise InvalidOperationError(
+      f"Invalid {field_name}: expected str or None, got {type(value).__name__}."
     )
 
-  normalized = dict(owner)
-  for field in ("first_name", "last_name"):
-    raw_value = normalized[field]
-    if not isinstance(raw_value, str) or not raw_value.strip():
+  cleaned = value.strip()
+  return cleaned if cleaned else None
+
+def _normalize_phone(value: object, field_name: str = "phone") -> str:
+  if not isinstance(value, str):
+    raise InvalidOperationError(
+        f"Invalid {field_name}: expected str, got {type(value).__name__}."
+    )
+
+  cleaned = value.strip()
+  if not cleaned:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: must be a non-empty phone string."
+    )
+
+  allowed_chars = set("0123456789+-() ")
+  if any(ch not in allowed_chars for ch in cleaned):
+    raise InvalidOperationError(
+        f"Invalid {field_name}: contains unsupported characters."
+    )
+
+  if "+" in cleaned and not cleaned.startswith("+"):
+    raise InvalidOperationError(
+        f"Invalid {field_name}: '+' is only allowed at the beginning."
+    )
+
+  digits_count = sum(ch.isdigit() for ch in cleaned)
+  if digits_count < 7 or digits_count > 15:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: expected between 7 and 15 digits, got {digits_count}."
+    )
+
+  return cleaned
+
+def _normalize_email(value: object, field_name: str = "email") -> str:
+  if not isinstance(value, str):
+    raise InvalidOperationError(
+        f"Invalid {field_name}: expected str, got {type(value).__name__}."
+    )
+
+  cleaned = value.strip().lower()
+  if not cleaned or any(ch.isspace() for ch in cleaned):
+    raise InvalidOperationError(
+        f"Invalid {field_name}: must be a non-empty string without spaces."
+    )
+
+  if cleaned.count("@") != 1:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: must contain exactly one '@'."
+    )
+
+  local_part, domain_part = cleaned.split("@")
+  if not local_part or not domain_part:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: missing local part or domain."
+    )
+
+  if (
+      "." not in domain_part
+      or domain_part.startswith(".")
+      or domain_part.endswith(".")
+      or ".." in domain_part
+  ):
+    raise InvalidOperationError(
+        f"Invalid {field_name}: invalid domain '{domain_part}'."
+    )
+
+  return cleaned
+
+
+MIN_CLIENT_AGE = 18
+MAX_CLIENT_AGE = 130
+
+
+def _calculate_age(birth_date: date, today: date | None = None) -> int:
+  ref = today if today is not None else date.today()
+  years = ref.year - birth_date.year
+  if (ref.month, ref.day) < (birth_date.month, birth_date.day):
+    years -= 1
+  return years
+
+
+def _normalize_birth_date(
+    value: object,
+    field_name: str = "birth_date",
+    today: date | None = None,
+) -> date:
+  ref = today if today is not None else date.today()
+
+  if isinstance(value, datetime):
+    birth_date = value.date()
+  elif isinstance(value, date):
+    birth_date = value
+  elif isinstance(value, str):
+    try:
+      birth_date = date.fromisoformat(value.strip())
+    except ValueError as exc:
       raise InvalidOperationError(
-        f"Invalid owner: '{field}' must be a non-empty string."
-      )
-    normalized[field] = raw_value.strip()
-  return normalized
+          f"Invalid {field_name}: expected ISO date 'YYYY-MM-DD', got '{value}'."
+      ) from exc
+  else:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: expected date or ISO date string, got {type(value).__name__}."
+    )
+
+  if birth_date > ref:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: birth date cannot be in the future."
+    )
+
+  age = _calculate_age(birth_date, ref)
+  if age > MAX_CLIENT_AGE:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: unrealistic age ({age})."
+    )
+  if age < MIN_CLIENT_AGE:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: client must be at least {MIN_CLIENT_AGE} years old, got {age}."
+    )
+
+  return birth_date
+
+class Client:
+  def __init__(
+    self,
+    first_name: str,
+    last_name: str,
+    birth_date: date,
+    middle_name: str | None = None,
+    phone: str = "",
+    email: str | None = None,
+    client_id: str | None = None,
+    status: ClientStatus | str = ClientStatus.ACTIVE
+  ) -> None:
+    self.client_id = client_id if client_id else uuid.uuid4().hex[:8]
+    self.first_name = _normalize_non_empty_str(first_name, "first_name")
+    self.last_name = _normalize_non_empty_str(last_name, "last_name")
+    self.birth_date = _normalize_birth_date(birth_date)
+    self.middle_name = _normalize_optional_str(middle_name, "middle_name")
+    self.phone = _normalize_phone(phone)
+    self.email = None if email is None else _normalize_email(email)
+    self.status = _coerce_enum(status, ClientStatus, "status")
+    self.account_ids: list[str] = []
+
+  @property
+  def age(self) -> int:
+    return _calculate_age(self.birth_date)
+
+  @property
+  def full_name(self) -> str:
+    parts = [self.last_name, self.first_name]
+    if self.middle_name:
+      parts.append(self.middle_name)
+    return " ".join(parts)
+
+  def __str__(self) -> str:
+    return f"Client({self.client_id}: {self.full_name}, {self.status.value})"
+
 
 class AbstractAccount(ABC):
   def __init__(
     self,
     account_id: str,
-    owner: dict,
+    owner: Client,
     balance: float = 0.0,
     status: Status = Status.ACTIVE
   ) -> None:
@@ -129,22 +298,23 @@ class AbstractAccount(ABC):
 class BankAccount(AbstractAccount):
   def __init__(
     self,
-    owner: dict,
+    owner: Client,
     account_id: str | None = None,
     balance: float = 0.0,
     status: Status | str = Status.ACTIVE,
     currency: Currency | str = Currency.USD
   ) -> None:
-    if not owner:
-      raise InvalidOperationError("Owner data must not be empty.")
+    if not isinstance(owner, Client):
+          raise InvalidOperationError(
+              f"Invalid owner: expected Client, got {type(owner).__name__}."
+          )
     account_id = account_id if account_id else uuid.uuid4().hex[:8]
-    normalized_owner = _normolalize_owner(owner)
     normalized_status = _coerce_enum(status, Status, "status")
     normalized_currency = _coerce_enum(currency, Currency, "currency")
     normalized_balance = _coerce_finite_number(balance, "balance")
     super().__init__(
       account_id=account_id,
-      owner=normalized_owner,
+      owner=owner,
       balance=normalized_balance,
       status=normalized_status
     )
@@ -173,7 +343,7 @@ class BankAccount(AbstractAccount):
     return {
       "account_type": type(self).__name__,
       "account_id": self.account_id,
-      "owner": self.owner,
+      "owner": self.owner.full_name,
       "status": self.status.value,
       "balance": self._balance,
       "currency": self.currency.value,
@@ -181,20 +351,18 @@ class BankAccount(AbstractAccount):
 
   def __str__(self):
       info = self.get_account_info()
-      owner = info["owner"]
-      owner_label = f"{owner.get('first_name', '')} {owner.get('last_name', '')}".strip()
       return (
-        f"{info['account_type']}\n"
-        f"Owner: {owner_label}\n"
-        f"Account: {info['account_id'][-4:]}\n"
-        f"Status: {info['status']}\n"
-        f"Balance: {info['balance']} {info['currency']}"
+        f"{info["account_type"]}\n"
+        f"Owner: {info["owner"]}\n"
+        f"Account: {info["account_id"][-4:]}\n"
+        f"Status: {info["status"]}\n"
+        f"Balance: {info["balance"]} {info["currency"]}"
       )
 
 class SavingsAccount(BankAccount):
   def __init__(
     self,
-    owner: dict,
+    owner: Client,
     account_id: str | None = None,
     balance: float = 0.0,
     status: Status | str = Status.ACTIVE,
@@ -253,7 +421,7 @@ class SavingsAccount(BankAccount):
 class PremiumAccount(BankAccount):
   def __init__(
     self,
-    owner: dict,
+    owner: Client,
     account_id: str | None = None,
     balance: float = 0.0,
     status: Status| str = Status.ACTIVE,
@@ -343,7 +511,7 @@ def _normalize_portfolio(portfolio: object) -> dict:
 class InvestmentAccount(BankAccount):
   def __init__(
     self,
-    owner: dict,
+    owner: Client,
     account_id: str | None = None,
     status: Status = Status.ACTIVE,
     currency: Currency = Currency.USD,
