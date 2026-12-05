@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 import math
 import os
 import sys
@@ -5,6 +6,8 @@ import sys
 from src.models import (
     AccountFrozenError,
     BankAccount,
+    Client,
+    ClientStatus,
     Currency,
     InsufficientFundsError,
     InvalidOperationError,
@@ -73,9 +76,206 @@ def _assert_raises(expected_exc: type[BaseException], fn, label: str) -> None:
     )
 
 
+def _years_ago(today: date, years: int) -> date:
+  try:
+    return today.replace(year=today.year - years)
+  except ValueError:
+    # 29 февраля -> 28 февраля в невисокосный год
+    return today.replace(year=today.year - years, day=28)
+
+
+def run_client_tests() -> tuple[Client, Client]:
+  today = date.today()
+
+  _section("Client valid creation & properties")
+  owner = Client(
+      first_name="  Ivan ",
+      last_name=" Ivanov ",
+      middle_name=" Petrovich ",
+      birth_date=date(1995, 5, 15),
+      phone="+7 (999) 123-45-67",
+      email="  IVAN.IVANOV@Example.COM ",
+  )
+  assert owner.first_name == "Ivan"
+  assert owner.last_name == "Ivanov"
+  assert owner.middle_name == "Petrovich"
+  assert owner.full_name == "Ivanov Ivan Petrovich"
+  assert owner.email == "ivan.ivanov@example.com"
+  assert owner.status == ClientStatus.ACTIVE
+  assert owner.account_ids == []
+  assert owner.age >= 30
+  _info(f"Created client: {owner} (age={owner.age})")
+
+  frozen_owner = Client(
+      first_name="Anna",
+      last_name="Smirnova",
+      birth_date=date(1998, 10, 20),
+      phone="+79001112233",
+      status=ClientStatus.BLOCKED,
+  )
+  assert frozen_owner.middle_name is None
+  assert frozen_owner.email is None
+  assert frozen_owner.full_name == "Smirnova Anna"
+  assert frozen_owner.status == ClientStatus.BLOCKED
+  _info(f"Created client without middle_name/email: {frozen_owner}")
+
+  _section("Client age boundary checks (>= 18)")
+  exact_18_birth = _years_ago(today, 18)
+  adult_today = Client(
+      first_name="Petr",
+      last_name="Sidorov",
+      birth_date=exact_18_birth,
+      phone="+79005554433",
+  )
+  assert (
+      adult_today.age == 18
+  ), f"Expected exact age 18, got {adult_today.age}"
+  _info(
+      f"[OK] Exact 18th birthday today allowed (birth_date={exact_18_birth}, age={adult_today.age})"
+  )
+
+  almost_18_birth = exact_18_birth + timedelta(days=1)
+  _assert_raises(
+      InvalidOperationError,
+      lambda: Client(
+          first_name="Petr",
+          last_name="Sidorov",
+          birth_date=almost_18_birth,
+          phone="+79005554433",
+      ),
+      f"Client turns 18 tomorrow ({almost_18_birth})",
+  )
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: Client(
+          first_name="Future",
+          last_name="User",
+          birth_date=today + timedelta(days=1),
+          phone="+79005554433",
+      ),
+      "Client birth_date in the future",
+  )
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: Client(
+          first_name="Ancient",
+          last_name="User",
+          birth_date=date(1850, 1, 1),
+          phone="+79005554433",
+      ),
+      "Client unrealistic age (> MAX_CLIENT_AGE)",
+  )
+
+  _section("Client invalid inputs")
+  for bad_name in ["", "   ", 123, None]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_name: Client(
+            first_name=v,
+            last_name="Ivanov",
+            birth_date=date(1995, 1, 1),
+            phone="+79001112233",
+        ),
+        f"Client first_name={bad_name!r}",
+    )
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_name: Client(
+            first_name="Ivan",
+            last_name=v,
+            birth_date=date(1995, 1, 1),
+            phone="+79001112233",
+        ),
+        f"Client last_name={bad_name!r}",
+    )
+
+  for empty_middle in ["", "   "]:
+    c = Client(
+        first_name="Ivan",
+        last_name="Ivanov",
+        middle_name=empty_middle,
+        birth_date=date(1995, 1, 1),
+        phone="+79001112233",
+    )
+    assert c.middle_name is None
+
+  for bad_middle in [123, True, []]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_middle: Client(
+            first_name="Ivan",
+            last_name="Ivanov",
+            middle_name=v,
+            birth_date=date(1995, 1, 1),
+            phone="+79001112233",
+        ),
+        f"Client middle_name={bad_middle!r}",
+    )
+
+  for bad_birth in ["not-a-date", "2020-99-99", 19950101, None]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_birth: Client(
+            first_name="Ivan",
+            last_name="Ivanov",
+            birth_date=v,
+            phone="+79001112233",
+        ),
+        f"Client birth_date={bad_birth!r}",
+    )
+
+  for bad_phone in ["", "   ", "abc", "12345", "1" * 20, "8+9001112233", 1234567]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_phone: Client(
+            first_name="Ivan",
+            last_name="Ivanov",
+            birth_date=date(1995, 1, 1),
+            phone=v,
+        ),
+        f"Client phone={bad_phone!r}",
+    )
+
+  for bad_email in ["", "   ", "plainaddress", "user@", "@domain.com", "user@domain", "user@dom..com", 123]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_email: Client(
+            first_name="Ivan",
+            last_name="Ivanov",
+            birth_date=date(1995, 1, 1),
+            phone="+79001112233",
+            email=v,
+        ),
+        f"Client email={bad_email!r}",
+    )
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: Client(
+          first_name="Ivan",
+          last_name="Ivanov",
+          birth_date=date(1995, 1, 1),
+          phone="+79001112233",
+          status="UNKNOWN_STATUS",
+      ),
+      "Client invalid status",
+  )
+
+  return owner, frozen_owner
+
+
 def run_tests() -> None:
-  owner = {"first_name": "Ivan", "last_name": "Ivanov"}
-  frozen_owner = {"first_name": "Anna", "last_name": "Smirnova"}
+  owner, frozen_owner = run_client_tests()
+
+  _section("BankAccount owner validation")
+  for bad_owner in [{"first_name": "Ivan", "last_name": "Ivanov"}, "Ivan Ivanov", None, 123]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda o=bad_owner: BankAccount(owner=o, balance=100.0),
+        f"BankAccount non-Client owner={bad_owner!r}",
+    )
 
   active_account = BankAccount(
       owner=owner,
@@ -89,6 +289,9 @@ def run_tests() -> None:
       status=Status.FROZEN,
       currency=Currency.EUR,
   )
+
+  assert active_account.get_account_info()["owner"] == owner.full_name
+  assert f"Owner: {owner.full_name}" in str(active_account)
 
   _section("Initial accounts")
   print(active_account, end="\n\n")
