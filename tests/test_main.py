@@ -1,20 +1,22 @@
-from datetime import date, timedelta
 import math
 import os
 import sys
+from datetime import date, datetime, timedelta
 
 from src.models import (
-    AccountFrozenError,
-    BankAccount,
-    Client,
-    ClientStatus,
-    Currency,
-    InsufficientFundsError,
-    InvalidOperationError,
-    InvestmentAccount,
-    PremiumAccount,
-    SavingsAccount,
-    Status,
+  AccountClosedError,
+  AccountFrozenError,
+  Bank,
+  BankAccount,
+  Client,
+  ClientStatus,
+  Currency,
+  InsufficientFundsError,
+  InvalidOperationError,
+  InvestmentAccount,
+  PremiumAccount,
+  SavingsAccount,
+  Status,
 )
 
 _COLORS = {
@@ -490,7 +492,332 @@ def run_tests() -> None:
         f"InvestmentAccount invalid growth_rates={bad_rates!r}",
     )
 
+  _section("SavingsAccount status is checked before min_balance")
+  frozen_savings = SavingsAccount(owner=owner, balance=100.0, status=Status.FROZEN)
+  _assert_raises(
+      AccountFrozenError,
+      lambda: frozen_savings.withdraw(50.0),
+      "frozen savings withdraw below min_balance",
+  )
+  closed_savings = SavingsAccount(owner=owner, balance=100.0, status=Status.CLOSED)
+  _assert_raises(
+      AccountClosedError,
+      lambda: closed_savings.withdraw(50.0),
+      "closed savings withdraw below min_balance",
+  )
+
+  run_bank_tests()
+
   print(_colorize("\nAll checks passed!", "green", "bold"))
+
+
+class _FakeClock:
+  def __init__(self, current: datetime) -> None:
+    self.current = current
+
+  def __call__(self) -> datetime:
+    return self.current
+
+
+DAY_TIME = datetime(2026, 6, 15, 12, 0)
+NIGHT_TIME = datetime(2026, 6, 15, 3, 0)
+
+
+def _make_client(first_name: str, last_name: str, phone: str) -> Client:
+  return Client(
+      first_name=first_name,
+      last_name=last_name,
+      birth_date=date(1990, 1, 1),
+      phone=phone,
+  )
+
+
+def run_bank_tests() -> None:
+  clock = _FakeClock(DAY_TIME)
+  bank = Bank("Test Bank", clock=clock)
+
+  # ------------------------------------------------------------------
+  # 4. Bank: clients
+  # ------------------------------------------------------------------
+  _section("Bank: creating several clients")
+  alice = bank.add_client(_make_client("Alice", "Ivanova", "+79000000001"), "1234")
+  boris = bank.add_client(_make_client("Boris", "Petrov", "+79000000002"), " 5678 ")
+  clara = bank.add_client(_make_client("Clara", "Sidorova", "+79000000003"), "000000")
+  assert bank.get_client(alice.client_id) is alice
+  assert bank.get_client(boris.client_id) is boris
+  assert bank.get_client(clara.client_id) is clara
+  _info(f"Registered clients: {alice}, {boris}, {clara}")
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.add_client(alice, "1234"),
+      "add already registered client",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.add_client("not a client", "1234"),
+      "add non-Client object",
+  )
+  for bad_pin in ["abcd", "12", "1234567", "12a4", "", 1234, None]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda p=bad_pin: bank.add_client(
+            _make_client("Pin", "Tester", "+79000000099"), p
+        ),
+        f"add_client pin={bad_pin!r}",
+    )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.get_client("missing"),
+      "get unknown client",
+  )
+
+  # ------------------------------------------------------------------
+  # 5. Bank: opening accounts
+  # ------------------------------------------------------------------
+  _section("Bank: opening accounts")
+  alice_savings = bank.open_account(
+      SavingsAccount(owner=alice, balance=1000.0, currency=Currency.USD)
+  )
+  alice_rub = bank.open_account(
+      BankAccount(owner=alice, balance=5000.0, currency=Currency.RUB)
+  )
+  boris_premium = bank.open_account(
+      PremiumAccount(owner=boris, balance=2500.0, currency=Currency.USD)
+  )
+  boris_basic = bank.open_account(
+      BankAccount(owner=boris, balance=300.0, currency=Currency.USD)
+  )
+  clara_basic = bank.open_account(
+      BankAccount(owner=clara, balance=700.0, currency=Currency.USD)
+  )
+  assert alice.account_ids == [alice_savings.account_id, alice_rub.account_id]
+  assert boris.account_ids == [boris_premium.account_id, boris_basic.account_id]
+  assert clara.account_ids == [clara_basic.account_id]
+  assert bank.get_account(alice_savings.account_id) is alice_savings
+  _info(f"Opened accounts: alice={len(alice.account_ids)}, "
+        f"boris={len(boris.account_ids)}, clara={len(clara.account_ids)}")
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.open_account(alice_savings),
+      "open already opened account",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.open_account("not an account"),
+      "open non-BankAccount object",
+  )
+  stranger = _make_client("Stranger", "Unknown", "+79000000077")
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.open_account(BankAccount(owner=stranger)),
+      "open account for unregistered client",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.get_account("missing"),
+      "get unknown account",
+  )
+
+  # ------------------------------------------------------------------
+  # 6. Bank: login attempts
+  # ------------------------------------------------------------------
+  _section("Bank: login attempts")
+  assert bank.authenticate_client(alice.client_id, "1234") is alice
+  assert bank.authenticate_client(boris.client_id, "5678") is boris
+  _info("Correct PINs accepted for Alice and Boris")
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.authenticate_client(alice.client_id, "9999"),
+      "Alice wrong PIN (1/3)",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.authenticate_client(alice.client_id, "abc"),
+      "Alice malformed PIN counts as failed (2/3)",
+  )
+  assert bank.authenticate_client(alice.client_id, "1234") is alice
+  assert alice.status == ClientStatus.ACTIVE
+  _info("Successful login resets Alice's failed attempts counter")
+
+  for attempt in range(1, Bank.MAX_FAILED_ATTEMPTS + 1):
+    _assert_raises(
+        InvalidOperationError,
+        lambda: bank.authenticate_client(clara.client_id, "1111"),
+        f"Clara wrong PIN ({attempt}/{Bank.MAX_FAILED_ATTEMPTS})",
+    )
+  assert clara.status == ClientStatus.BLOCKED
+  _info(f"Clara is blocked: {clara}")
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.authenticate_client(clara.client_id, "000000"),
+      "blocked Clara with correct PIN",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.open_account(BankAccount(owner=clara)),
+      "open account for blocked client",
+  )
+
+  events = bank.suspicious_events
+  assert len(events) == 1, f"Expected 1 suspicious event, got {len(events)}"
+  assert events[0].action == "authenticate_client"
+  assert events[0].client_id == clara.client_id
+  assert events[0].timestamp == DAY_TIME
+  _info(f"Suspicious event logged: {events[0]}")
+
+  events.clear()
+  assert len(bank.suspicious_events) == 1, "suspicious_events must return a copy"
+
+  # ------------------------------------------------------------------
+  # 7. Bank: freezing accounts
+  # ------------------------------------------------------------------
+  _section("Bank: freezing and unfreezing accounts")
+  bank.freeze_account(boris_premium.account_id)
+  assert boris_premium.status == Status.FROZEN
+  _assert_raises(
+      AccountFrozenError,
+      lambda: boris_premium.withdraw(100.0),
+      "withdraw from frozen premium account",
+  )
+  _assert_raises(
+      AccountFrozenError,
+      lambda: boris_premium.deposit(100.0),
+      "deposit to frozen premium account",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.freeze_account(boris_premium.account_id),
+      "freeze already frozen account",
+  )
+
+  bank.unfreeze_account(boris_premium.account_id)
+  assert boris_premium.status == Status.ACTIVE
+  boris_premium.deposit(100.0)
+  _info(f"Unfrozen premium account balance: {boris_premium.balance}")
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.unfreeze_account(boris_premium.account_id),
+      "unfreeze active account",
+  )
+
+  _section("Bank: closing accounts")
+  bank.close_account(boris_basic.account_id)
+  assert boris_basic.status == Status.CLOSED
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.close_account(boris_basic.account_id),
+      "close already closed account",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.freeze_account(boris_basic.account_id),
+      "freeze closed account",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.unfreeze_account(boris_basic.account_id),
+      "unfreeze closed account",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.freeze_account("missing"),
+      "freeze unknown account",
+  )
+
+  # ------------------------------------------------------------------
+  # 8. Bank: night restriction window
+  # ------------------------------------------------------------------
+  _section("Bank: operations are prohibited between 00:00 and 05:00")
+  clock.current = NIGHT_TIME
+  night_account = BankAccount(owner=alice, balance=10.0)
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.open_account(night_account),
+      "open account at night",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.freeze_account(alice_savings.account_id),
+      "freeze account at night",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.unfreeze_account(alice_savings.account_id),
+      "unfreeze account at night",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.close_account(alice_savings.account_id),
+      "close account at night",
+  )
+  assert night_account.account_id not in alice.account_ids
+  assert alice_savings.status == Status.ACTIVE
+
+  night_events = bank.suspicious_events[1:]
+  assert [e.action for e in night_events] == [
+      "open_account",
+      "freeze_account",
+      "unfreeze_account",
+      "close_account",
+  ], f"Unexpected night events: {night_events}"
+  assert all(e.timestamp == NIGHT_TIME for e in night_events)
+  assert night_events[0].client_id == alice.client_id
+  assert night_events[0].account_id == night_account.account_id
+  _info(f"Night attempts logged as suspicious: {len(night_events)}")
+
+  for boundary, allowed in [
+      (datetime(2026, 6, 15, 0, 0), False),
+      (datetime(2026, 6, 15, 4, 59), False),
+      (datetime(2026, 6, 15, 5, 0), True),
+      (datetime(2026, 6, 14, 23, 59), True),
+  ]:
+    assert bank._is_night_window(boundary) is not allowed, f"boundary {boundary}"
+  _info("Night window boundaries: 00:00-04:59 restricted, 05:00 and 23:59 allowed")
+
+  # ------------------------------------------------------------------
+  # 9. Bank: search & analytics (allowed at any time)
+  # ------------------------------------------------------------------
+  _section("Bank: search and analytics work at night")
+  alice_accounts = bank.search_accounts(alice.client_id, None, None)
+  assert alice_accounts == [alice_savings, alice_rub]
+  assert bank.search_accounts(None, "savings", None) == [alice_savings]
+  assert bank.search_accounts(None, PremiumAccount, "active") == [boris_premium]
+  assert bank.search_accounts(boris.client_id, None, Status.CLOSED) == [boris_basic]
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.search_accounts(None, "unknown", None),
+      "search with unknown account type",
+  )
+
+  totals = bank.get_total_balance()
+  expected_usd = round(
+      alice_savings.balance + boris_premium.balance + clara_basic.balance, 2
+  )
+  assert totals == {Currency.USD: expected_usd, Currency.RUB: 5000.0}, totals
+  _info(f"Total balance (closed accounts excluded): {totals}")
+
+  ranking = bank.get_clients_ranking()
+  assert [client for client, _ in ranking] == [boris, alice, clara]
+  assert ranking[0][1] == boris_premium.balance
+  _info("USD ranking: " + ", ".join(f"{c.full_name}={v}" for c, v in ranking))
+
+  rub_top = bank.get_clients_ranking("rub", limit=1)
+  assert rub_top == [(alice, 5000.0)]
+  for bad_limit in [0, -1, 1.5, True]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda lim=bad_limit: bank.get_clients_ranking(limit=lim),
+        f"get_clients_ranking limit={bad_limit!r}",
+    )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.get_clients_ranking("GBP"),
+      "get_clients_ranking unsupported currency",
+  )
 
 
 if __name__ == "__main__":
