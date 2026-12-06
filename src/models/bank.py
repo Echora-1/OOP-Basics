@@ -1,0 +1,310 @@
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import ClassVar
+
+from .accounts import BankAccount, PremiumAccount, SavingsAccount
+from .client import Client
+from .enums import ClientStatus, Currency, Status
+from .exceptions import InvalidOperationError
+from .validators import _coerce_enum, _normalize_non_empty_str, _normalize_pin
+
+
+@dataclass(frozen=True)
+class SuspiciousActivity:
+  timestamp: datetime
+  action: str
+  reason: str
+  client_id: str | None = None
+  account_id: str | None = None
+
+
+class Bank:
+  ACCOUNT_TYPE_MAP: ClassVar[dict[str, type[BankAccount]]] = {
+      "savings": SavingsAccount,
+      "savingsaccount": SavingsAccount,
+      "premium": PremiumAccount,
+      "premiumaccount": PremiumAccount,
+  }
+  MAX_FAILED_ATTEMPTS = 3
+  NIGHT_START_HOUR = 0
+  NIGHT_END_HOUR = 5
+
+  def __init__(
+      self,
+      name: str = "Bank",
+      *,
+      clock: Callable[[], datetime] = datetime.now,
+  ) -> None:
+    self.name = _normalize_non_empty_str(name, "name")
+    self._clock = clock
+    self._clients: dict[str, Client] = {}
+    self._accounts: dict[str, BankAccount] = {}
+    self._failed_login_attempts: dict[str, int] = {}
+    self._client_pins: dict[str, str] = {}
+    self._suspicious_events: list[SuspiciousActivity] = []
+
+  @property
+  def suspicious_events(self) -> list[SuspiciousActivity]:
+    return list(self._suspicious_events)
+
+  def _is_night_window(self, current_time: datetime) -> bool:
+    return self.NIGHT_START_HOUR <= current_time.hour < self.NIGHT_END_HOUR
+
+  def _flag_suspicious(
+      self,
+      *,
+      action: str,
+      reason: str,
+      client_id: str | None = None,
+      account_id: str | None = None,
+      timestamp: datetime | None = None,
+  ) -> None:
+    event = SuspiciousActivity(
+        timestamp=timestamp if timestamp is not None else self._clock(),
+        action=action,
+        reason=reason,
+        client_id=client_id,
+        account_id=account_id,
+    )
+    self._suspicious_events.append(event)
+
+  def _ensure_operating_hours(
+      self,
+      *,
+      action: str,
+      client_id: str | None = None,
+      account_id: str | None = None,
+  ) -> None:
+    now = self._clock()
+    if self._is_night_window(now):
+      self._flag_suspicious(
+          action=action,
+          reason="Operation attempted during night restriction window (00:00-05:00).",
+          client_id=client_id,
+          account_id=account_id,
+          timestamp=now,
+      )
+      raise InvalidOperationError(
+          "Operations are prohibited between 00:00 and 05:00."
+      )
+
+  def add_client(self, client: Client, pin: str) -> Client:
+    if not isinstance(client, Client):
+      raise InvalidOperationError(
+        f"Invalid client: expected Client, got {type(client).__name__}."
+      )
+    if client.client_id in self._clients:
+      raise InvalidOperationError(
+        f"Client '{client.client_id}' is already registered."
+      )
+
+    normalized_pin = _normalize_pin(pin)
+
+    self._clients[client.client_id] = client
+    self._client_pins[client.client_id] = normalized_pin
+    self._failed_login_attempts[client.client_id] = 0
+    return client
+
+  def get_client(self, client_id: str) -> Client:
+    client = self._clients.get(client_id)
+    if client is None:
+      raise InvalidOperationError(f"Client '{client_id}' not found.")
+    return client
+
+  def get_account(self, account_id: str) -> BankAccount:
+    account = self._accounts.get(account_id)
+    if account is None:
+      raise InvalidOperationError(f"Account '{account_id}' not found.")
+    return account
+
+  def open_account(self, account: BankAccount) -> BankAccount:
+    if not isinstance(account, BankAccount):
+      raise InvalidOperationError(
+          f"Invalid account: expected BankAccount, got {type(account).__name__}."
+      )
+    self._ensure_operating_hours(
+        action="open_account",
+        client_id=account.owner.client_id,
+        account_id=account.account_id,
+    )
+    if account.account_id in self._accounts:
+      raise InvalidOperationError(
+          f"Account '{account.account_id}' is already opened."
+      )
+
+    client = self.get_client(account.owner.client_id)
+    if client.status == ClientStatus.BLOCKED:
+      raise InvalidOperationError(
+          f"Cannot open account for blocked client '{client.client_id}'."
+      )
+
+    self._accounts[account.account_id] = account
+    if account.account_id not in client.account_ids:
+      client.account_ids.append(account.account_id)
+    return account
+
+  def close_account(self, account_id: str) -> BankAccount:
+    self._ensure_operating_hours(action="close_account", account_id=account_id)
+    account = self.get_account(account_id)
+    if account.status == Status.CLOSED:
+      raise InvalidOperationError(f"Account '{account_id}' is already closed.")
+
+    account.status = Status.CLOSED
+    return account
+
+  def freeze_account(self, account_id: str) -> BankAccount:
+    self._ensure_operating_hours(action="freeze_account", account_id=account_id)
+    account = self.get_account(account_id)
+    if account.status == Status.CLOSED:
+      raise InvalidOperationError(
+          f"Cannot freeze closed account '{account_id}'."
+      )
+    if account.status == Status.FROZEN:
+      raise InvalidOperationError(f"Account '{account_id}' is already frozen.")
+    account.status = Status.FROZEN
+    return account
+
+  def unfreeze_account(self, account_id: str) -> BankAccount:
+    self._ensure_operating_hours(action="unfreeze_account", account_id=account_id)
+    account = self.get_account(account_id)
+    if account.status != Status.FROZEN:
+      raise InvalidOperationError(
+          f"Cannot unfreeze account '{account_id}' with status '{account.status.value}'."
+      )
+    account.status = Status.ACTIVE
+    return account
+
+  def authenticate_client(self, client_id: str, pin: str) -> Client:
+    client = self.get_client(client_id)
+    cid = client.client_id
+
+    if client.status == ClientStatus.BLOCKED:
+      raise InvalidOperationError(f"Client '{cid}' is blocked.")
+
+    try:
+      normalized_pin = _normalize_pin(pin)
+      is_match = (
+          self._client_pins.get(cid) is not None
+          and normalized_pin == self._client_pins[cid]
+      )
+    except InvalidOperationError:
+      is_match = False
+
+    if is_match:
+      self._failed_login_attempts[cid] = 0
+      return client
+
+    attempts = self._failed_login_attempts.get(cid, 0) + 1
+    self._failed_login_attempts[cid] = attempts
+
+    if attempts >= self.MAX_FAILED_ATTEMPTS:
+      client.status = ClientStatus.BLOCKED
+      self._flag_suspicious(
+          action="authenticate_client",
+          reason="Client blocked after max failed PIN attempts.",
+          client_id=cid,
+      )
+      raise InvalidOperationError(
+          f"Client '{cid}' blocked after {attempts} failed login attempts."
+      )
+
+    remaining = self.MAX_FAILED_ATTEMPTS - attempts
+    raise InvalidOperationError(
+        f"Authentication failed for client '{cid}'. Remaining attempts:"
+        f" {remaining}."
+    )
+
+  def _resolve_account_type(self, account_type: type[BankAccount] | str | None):
+    if account_type is None:
+      return None
+
+    if isinstance(account_type, type):
+      if not issubclass(account_type, BankAccount):
+        raise InvalidOperationError(
+          "account_type must be a subclass of BankAccount."
+        )
+      return account_type
+
+    if isinstance(account_type, str):
+      key = account_type.strip().lower()
+      if not key:
+        raise InvalidOperationError(
+          "account_type cannot be empty or whitespace."
+        )
+      resolved = self.ACCOUNT_TYPE_MAP.get(key)
+      if resolved is None:
+        raise InvalidOperationError(f"Unknown account type: '{account_type}'.")
+      return resolved
+
+    raise InvalidOperationError(
+      "account_type must be a BankAccount subclass, a str, or None."
+    )
+
+  def search_accounts(
+      self,
+      client_id: str | None,
+      account_type: type[BankAccount] | str | None,
+      status: Status| str | None
+    ) -> list[BankAccount]:
+
+      target_account_type = self._resolve_account_type(account_type)
+      target_status = (
+          None
+          if status is None
+          else _coerce_enum(status, Status, "account status")
+      )
+
+      if client_id is not None:
+        client = self.get_client(client_id)
+        candidates = [
+          self._accounts[acc_id]
+          for acc_id in client.account_ids
+          if acc_id in self._accounts
+        ]
+      else:
+        candidates = list(self._accounts.values())
+
+      return [
+        acc
+        for acc in candidates
+        if (target_account_type is None or isinstance(acc, target_account_type))
+        and (target_status is None or acc.status == target_status)
+      ]
+
+  @staticmethod
+  def _sum_by_currency(accounts: list[BankAccount]) -> dict[Currency, float]:
+    totals: dict[Currency, float] = {}
+    for acc in accounts:
+      if acc.status == Status.CLOSED:
+        continue
+      totals[acc.currency] = round(totals.get(acc.currency, 0.0) + acc.balance, 2)
+    return totals
+
+  def _client_totals(self, client: Client) -> dict[Currency, float]:
+    return self._sum_by_currency([
+      self._accounts[acc_id]
+      for acc_id in client.account_ids
+      if acc_id in self._accounts
+    ])
+
+  def get_total_balance(self) -> dict[Currency, float]:
+    return self._sum_by_currency(list(self._accounts.values()))
+
+  def get_clients_ranking(
+      self,
+      currency: Currency | str = Currency.USD,
+      limit: int | None = None,
+  ) -> list[tuple[Client, float]]:
+    target_currency = _coerce_enum(currency, Currency, "currency")
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
+    ):
+      raise InvalidOperationError("limit must be a positive int or None.")
+
+    ranking = [
+      (client, self._client_totals(client).get(target_currency, 0.0))
+      for client in self._clients.values()
+    ]
+    ranking.sort(key=lambda item: (-item[1], item[0].full_name))
+    return ranking if limit is None else ranking[:limit]
