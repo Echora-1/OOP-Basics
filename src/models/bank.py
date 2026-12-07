@@ -3,7 +3,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import ClassVar
 
-from .accounts import BankAccount, PremiumAccount, SavingsAccount
+from .accounts import (
+  BankAccount,
+  InvestmentAccount,
+  PremiumAccount,
+  SavingsAccount,
+)
 from .client import Client
 from .enums import ClientStatus, Currency, Status
 from .exceptions import InvalidOperationError
@@ -21,10 +26,14 @@ class SuspiciousActivity:
 
 class Bank:
   ACCOUNT_TYPE_MAP: ClassVar[dict[str, type[BankAccount]]] = {
+      "bank": BankAccount,
+      "bankaccount": BankAccount,
       "savings": SavingsAccount,
       "savingsaccount": SavingsAccount,
       "premium": PremiumAccount,
       "premiumaccount": PremiumAccount,
+      "investment": InvestmentAccount,
+      "investmentaccount": InvestmentAccount,
   }
   MAX_FAILED_ATTEMPTS = 3
   NIGHT_START_HOUR = 0

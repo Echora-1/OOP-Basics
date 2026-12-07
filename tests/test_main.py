@@ -591,9 +591,16 @@ def run_bank_tests() -> None:
   clara_basic = bank.open_account(
       BankAccount(owner=clara, balance=700.0, currency=Currency.USD)
   )
+  clara_investment = bank.open_account(
+      InvestmentAccount(
+          owner=clara,
+          portfolio={"stocks": 150.0, "etf": 50.0},
+          currency=Currency.USD,
+      )
+  )
   assert alice.account_ids == [alice_savings.account_id, alice_rub.account_id]
   assert boris.account_ids == [boris_premium.account_id, boris_basic.account_id]
-  assert clara.account_ids == [clara_basic.account_id]
+  assert clara.account_ids == [clara_basic.account_id, clara_investment.account_id]
   assert bank.get_account(alice_savings.account_id) is alice_savings
   _info(f"Opened accounts: alice={len(alice.account_ids)}, "
         f"boris={len(boris.account_ids)}, clara={len(clara.account_ids)}")
@@ -793,9 +800,42 @@ def run_bank_tests() -> None:
       "search with unknown account type",
   )
 
+  _section("Bank: search supports every account type")
+  all_accounts = [
+      alice_savings,
+      alice_rub,
+      boris_premium,
+      boris_basic,
+      clara_basic,
+      clara_investment,
+  ]
+  for account_type, expected in [
+      ("bank", all_accounts),
+      ("BankAccount", all_accounts),
+      (BankAccount, all_accounts),
+      ("savings", [alice_savings]),
+      ("SavingsAccount", [alice_savings]),
+      ("premium", [boris_premium]),
+      (" PremiumAccount ", [boris_premium]),
+      ("investment", [clara_investment]),
+      ("investmentaccount", [clara_investment]),
+      (InvestmentAccount, [clara_investment]),
+  ]:
+    found = bank.search_accounts(None, account_type, None)
+    assert found == expected, f"search by {account_type!r}: {found}"
+    _info(f"[OK] search by {account_type!r}: {len(found)} account(s)")
+  for account_cls in (BankAccount, SavingsAccount, PremiumAccount, InvestmentAccount):
+    full_name = account_cls.__name__.lower()
+    assert Bank.ACCOUNT_TYPE_MAP[full_name] is account_cls
+    assert Bank.ACCOUNT_TYPE_MAP[full_name.removesuffix("account")] is account_cls
+
   totals = bank.get_total_balance()
   expected_usd = round(
-      alice_savings.balance + boris_premium.balance + clara_basic.balance, 2
+      alice_savings.balance
+      + boris_premium.balance
+      + clara_basic.balance
+      + clara_investment.balance,
+      2,
   )
   assert totals == {Currency.USD: expected_usd, Currency.RUB: 5000.0}, totals
   _info(f"Total balance (closed accounts excluded): {totals}")
