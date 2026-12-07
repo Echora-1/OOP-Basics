@@ -184,6 +184,101 @@ class Bank:
     account.status = Status.ACTIVE
     return account
 
+  def _get_operable_account(self, account_id: str, action: str) -> BankAccount:
+    account = self.get_account(account_id)
+    client = self.get_client(account.owner.client_id)
+    if client.status == ClientStatus.BLOCKED:
+      raise InvalidOperationError(
+        f"Client '{client.client_id}' is blocked; {action} is not allowed."
+      )
+    return account
+
+  def deposit(self, account_id: str, amount: float) -> BankAccount:
+    account = self._get_operable_account(account_id, "deposit")
+    self._ensure_operating_hours(
+        action="deposit",
+        client_id=account.owner.client_id,
+        account_id=account_id,
+    )
+    account.deposit(amount)
+    return account
+
+  def withdraw(self, account_id: str, amount: float) -> BankAccount:
+    account = self._get_operable_account(account_id, "withdraw")
+    self._ensure_operating_hours(
+        action="withdraw",
+        client_id=account.owner.client_id,
+        account_id=account_id,
+    )
+    account.withdraw(amount)
+    return account
+
+  def transfer(
+      self,
+      from_account_id: str,
+      to_account_id: str,
+      amount: float,
+  ) -> tuple[BankAccount, BankAccount]:
+    from_account = self._get_operable_account(from_account_id, "transfer")
+    to_account = self._get_operable_account(to_account_id, "transfer")
+    self._ensure_operating_hours(
+        action="transfer",
+        client_id=from_account.owner.client_id,
+        account_id=from_account_id,
+    )
+    from_account.ensure_can_operate("transfer")
+    to_account.ensure_can_operate("transfer")
+
+    if from_account.account_id == to_account.account_id:
+      raise InvalidOperationError(
+          f"Cannot transfer to the same account '{from_account.account_id}'."
+      )
+    if from_account.currency != to_account.currency:
+      raise InvalidOperationError(
+          "Cannot transfer between accounts in different currencies "
+          f"({from_account.currency.value} → {to_account.currency.value})."
+      )
+
+    from_account.withdraw(amount)
+    to_account.deposit(amount)
+
+    return from_account, to_account
+
+  def _get_investment_account(
+      self, account_id: str, action: str
+  ) -> InvestmentAccount:
+    account = self._get_operable_account(account_id, action)
+    if not isinstance(account, InvestmentAccount):
+      raise InvalidOperationError(
+          f"Account '{account_id}' is {type(account).__name__}; "
+          f"{action} is only available for InvestmentAccount."
+      )
+    return account
+
+  def buy_asset(
+      self, account_id: str, asset_type: str, amount: float
+  ) -> InvestmentAccount:
+    account = self._get_investment_account(account_id, "buy_asset")
+    self._ensure_operating_hours(
+        action="buy_asset",
+        client_id=account.owner.client_id,
+        account_id=account_id,
+    )
+    account.buy(asset_type, amount)
+    return account
+
+  def sell_asset(
+      self, account_id: str, asset_type: str, amount: float
+  ) -> InvestmentAccount:
+    account = self._get_investment_account(account_id, "sell_asset")
+    self._ensure_operating_hours(
+        action="sell_asset",
+        client_id=account.owner.client_id,
+        account_id=account_id,
+    )
+    account.sell(asset_type, amount)
+    return account
+
   def authenticate_client(self, client_id: str, pin: str) -> Client:
     client = self.get_client(client_id)
     cid = client.client_id

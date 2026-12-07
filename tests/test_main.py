@@ -479,7 +479,11 @@ def run_tests() -> None:
       (SavingsAccount(owner=owner, balance=50.0, min_balance=100.0), 0.0),
       (PremiumAccount(owner=owner, balance=200.0, overdraft_limit=300.0), 500.0),
       (PremiumAccount(owner=owner, balance=0.0, overdraft_limit=0.0), 0.0),
-      (InvestmentAccount(owner=owner, portfolio={"stocks": 300.0}), 300.0),
+      (InvestmentAccount(owner=owner, portfolio={"stocks": 300.0}), 0.0),
+      (
+          InvestmentAccount(owner=owner, portfolio={"stocks": 300.0}, cash=50.0),
+          50.0,
+      ),
   ]:
     assert account.available_funds == expected, (
         f"{type(account).__name__}: expected {expected}, got {account.available_funds}"
@@ -525,15 +529,23 @@ def run_tests() -> None:
       status=Status.ACTIVE,
       currency=Currency.USD,
   )
-  assert (
-      investment._balance == 2000.0
-  ), f"Unexpected investment balance: {investment._balance}"
+  assert investment.balance == 2000.0, f"Unexpected balance: {investment.balance}"
+  assert investment.cash == 0.0, f"Unexpected cash: {investment.cash}"
+  assert investment.invested == 2000.0, f"Unexpected invested: {investment.invested}"
 
-  investment.deposit(500.0, asset_type="stocks")
-  investment.withdraw(200.0, asset_type="bonds")
-  assert (
-      investment._balance == 2300.0
-  ), f"Unexpected balance after ops: {investment._balance}"
+  investment.deposit(500.0)
+  assert investment.cash == 500.0 and investment.balance == 2500.0
+  investment.buy("stocks", 500.0)
+  assert investment.portfolio["stocks"] == 1500.0 and investment.cash == 0.0
+  assert investment.balance == 2500.0, "buy must not change total balance"
+  investment.sell("bonds", 200.0)
+  assert investment.portfolio["bonds"] == 300.0 and investment.cash == 200.0
+  investment.withdraw(200.0)
+  assert investment.balance == 2300.0, f"Unexpected balance: {investment.balance}"
+  assert investment.cash == 0.0, f"Unexpected cash: {investment.cash}"
+  info = investment.get_account_info()
+  assert info["cash"] == 0.0 and info["portfolio"]["stocks"] == 1500.0
+  assert "Cash: 0.00 USD" in str(investment)
 
   rates = {"stocks": 0.10, "bonds": 0.04, "etf": 0.07}
   projected = investment.project_yearly_growth(rates)
@@ -541,14 +553,41 @@ def run_tests() -> None:
       projected == 197.0
   ), f"Unexpected projected growth: {projected}"
   _info(
-      f"Portfolio balance: {investment._balance}, projected yearly growth: {projected}"
+      f"Balance: {investment.balance} (cash {investment.cash}, "
+      f"invested {investment.invested}), projected yearly growth: {projected}"
   )
 
+  _section("InvestmentAccount cash vs assets")
   _assert_raises(
       InsufficientFundsError,
-      lambda: investment.withdraw(1000.0, asset_type="bonds"),
-      "investment withdraw more than asset balance",
+      lambda: investment.withdraw(1.0),
+      "investment withdraw with zero cash (assets are not withdrawable)",
   )
+  _assert_raises(
+      InsufficientFundsError,
+      lambda: investment.buy("etf", 1.0),
+      "investment buy with zero cash",
+  )
+  _assert_raises(
+      InsufficientFundsError,
+      lambda: investment.sell("bonds", 1000.0),
+      "investment sell more than asset position",
+  )
+  with_cash = InvestmentAccount(
+      owner=owner, portfolio={"stocks": 100.0}, cash=50.0
+  )
+  assert with_cash.balance == 150.0 and with_cash.available_funds == 50.0
+  _info(f"[OK] Initial cash: balance={with_cash.balance}, "
+        f"available_funds={with_cash.available_funds}")
+
+  frozen_investment = InvestmentAccount(
+      owner=owner, portfolio={"stocks": 100.0}, cash=50.0, status=Status.FROZEN
+  )
+  for action_name, fn in [
+      ("buy", lambda: frozen_investment.buy("stocks", 10.0)),
+      ("sell", lambda: frozen_investment.sell("stocks", 10.0)),
+  ]:
+    _assert_raises(AccountFrozenError, fn, f"frozen investment {action_name}")
 
   _section("InvestmentAccount invalid inputs")
   _assert_raises(
@@ -556,22 +595,35 @@ def run_tests() -> None:
       lambda: InvestmentAccount(owner=owner, portfolio={"crypto": 100.0}),
       "InvestmentAccount unsupported asset in portfolio",
   )
+  for bad_cash in [-1.0, math.inf, math.nan, True, "100"]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda c=bad_cash: InvestmentAccount(owner=owner, cash=c),
+        f"InvestmentAccount cash={bad_cash!r}",
+    )
+  trader = InvestmentAccount(owner=owner, portfolio={"stocks": 100.0}, cash=100.0)
   for bad_amt in [-10.0, 0.0, math.inf, -math.inf, math.nan, True]:
-    _assert_raises(
-        InvalidOperationError,
-        lambda a=bad_amt: investment.deposit(a, asset_type="stocks"),
-        f"InvestmentAccount deposit amount={bad_amt!r}",
-    )
-    _assert_raises(
-        InvalidOperationError,
-        lambda a=bad_amt: investment.withdraw(a, asset_type="stocks"),
-        f"InvestmentAccount withdraw amount={bad_amt!r}",
-    )
+    for op_name, op in [
+        ("deposit", lambda a: trader.deposit(a)),
+        ("withdraw", lambda a: trader.withdraw(a)),
+        ("buy", lambda a: trader.buy("stocks", a)),
+        ("sell", lambda a: trader.sell("stocks", a)),
+    ]:
+      _assert_raises(
+          InvalidOperationError,
+          lambda a=bad_amt, op=op: op(a),
+          f"InvestmentAccount {op_name} amount={bad_amt!r}",
+      )
   for bad_asset in [None, "gold", 123]:
     _assert_raises(
         InvalidOperationError,
-        lambda asset=bad_asset: investment.deposit(50.0, asset_type=asset),
-        f"InvestmentAccount deposit asset_type={bad_asset!r}",
+        lambda asset=bad_asset: trader.buy(asset, 10.0),
+        f"InvestmentAccount buy asset_type={bad_asset!r}",
+    )
+    _assert_raises(
+        InvalidOperationError,
+        lambda asset=bad_asset: trader.sell(asset, 10.0),
+        f"InvestmentAccount sell asset_type={bad_asset!r}",
     )
   for bad_rates in [
       "not_a_dict",
@@ -584,6 +636,21 @@ def run_tests() -> None:
         lambda gr=bad_rates: investment.project_yearly_growth(gr),
         f"InvestmentAccount invalid growth_rates={bad_rates!r}",
     )
+
+  _section("Every account type supports deposit/withdraw (LSP)")
+  for account in [
+      BankAccount(owner=owner),
+      SavingsAccount(owner=owner, balance=100.0, min_balance=100.0),
+      PremiumAccount(owner=owner, fixed_fee=0.0),
+      InvestmentAccount(owner=owner, portfolio={"etf": 300.0}),
+  ]:
+    before = account.balance
+    account.deposit(100.0)
+    account.withdraw(40.0)
+    assert account.balance == round(before + 60.0, 2), (
+        f"{type(account).__name__}: {before} -> {account.balance}"
+    )
+    _info(f"[OK] {type(account).__name__}: {before} +100 -40 = {account.balance}")
 
   _section("SavingsAccount status is checked before min_balance")
   frozen_savings = SavingsAccount(owner=owner, balance=100.0, status=Status.FROZEN)
@@ -600,6 +667,7 @@ def run_tests() -> None:
   )
 
   run_bank_tests()
+  run_bank_money_tests()
 
   print(_colorize("\nAll checks passed!", "green", "bold"))
 
@@ -951,6 +1019,365 @@ def run_bank_tests() -> None:
       lambda: bank.get_clients_ranking("GBP"),
       "get_clients_ranking unsupported currency",
   )
+
+  # ------------------------------------------------------------------
+  # 10. Bank: buying and selling assets
+  # ------------------------------------------------------------------
+  _section("Bank: buy_asset / sell_asset")
+  clock.current = DAY_TIME
+  alice_investment = bank.open_account(
+      InvestmentAccount(owner=alice, portfolio={"bonds": 100.0}, cash=300.0)
+  )
+  bank.buy_asset(alice_investment.account_id, "stocks", 200.0)
+  assert alice_investment.portfolio["stocks"] == 200.0
+  assert alice_investment.cash == 100.0
+  bank.sell_asset(alice_investment.account_id, "bonds", 50.0)
+  assert alice_investment.portfolio["bonds"] == 50.0
+  assert alice_investment.cash == 150.0
+  assert alice_investment.balance == 400.0, alice_investment.balance
+  _info(f"After buy 200 stocks and sell 50 bonds: cash={alice_investment.cash}, "
+        f"portfolio={alice_investment.portfolio}")
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.buy_asset(alice_savings.account_id, "stocks", 10.0),
+      "buy_asset on non-investment account",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.buy_asset(clara_investment.account_id, "stocks", 10.0),
+      "buy_asset for blocked client",
+  )
+  _assert_raises(
+      InsufficientFundsError,
+      lambda: bank.buy_asset(alice_investment.account_id, "etf", 1000.0),
+      "buy_asset with insufficient cash",
+  )
+  _assert_raises(
+      InsufficientFundsError,
+      lambda: bank.sell_asset(alice_investment.account_id, "bonds", 1000.0),
+      "sell_asset more than position",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.sell_asset("missing", "bonds", 10.0),
+      "sell_asset on unknown account",
+  )
+
+  bank.freeze_account(alice_investment.account_id)
+  _assert_raises(
+      AccountFrozenError,
+      lambda: bank.buy_asset(alice_investment.account_id, "stocks", 10.0),
+      "buy_asset on frozen account",
+  )
+  bank.unfreeze_account(alice_investment.account_id)
+
+  _section("Bank: buy_asset / sell_asset are prohibited at night")
+  clock.current = NIGHT_TIME
+  events_before = len(bank.suspicious_events)
+  portfolio_before = dict(alice_investment.portfolio)
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.buy_asset(alice_investment.account_id, "stocks", 10.0),
+      "buy_asset at night",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.sell_asset(alice_investment.account_id, "bonds", 10.0),
+      "sell_asset at night",
+  )
+  assert alice_investment.portfolio == portfolio_before
+  assert alice_investment.cash == 150.0
+  new_events = bank.suspicious_events[events_before:]
+  assert [e.action for e in new_events] == ["buy_asset", "sell_asset"], new_events
+  assert all(
+      e.client_id == alice.client_id
+      and e.account_id == alice_investment.account_id
+      for e in new_events
+  )
+  _info(f"Night trades logged as suspicious: {len(new_events)}")
+
+
+
+def _balances(*accounts: BankAccount) -> tuple[float, ...]:
+  return tuple(account.balance for account in accounts)
+
+
+def _assert_unchanged(
+    expected_exc: type[BaseException],
+    fn,
+    label: str,
+    *accounts: BankAccount,
+) -> None:
+  before = _balances(*accounts)
+  _assert_raises(expected_exc, fn, label)
+  after = _balances(*accounts)
+  assert after == before, f"{label}: balances changed {before} -> {after}"
+
+
+def run_bank_money_tests() -> None:
+  clock = _FakeClock(DAY_TIME)
+  bank = Bank("Money Bank", clock=clock)
+
+  anna = bank.add_client(_make_client("Anna", "Orlova", "+79000000011"), "1111")
+  boris = bank.add_client(_make_client("Boris", "Kuznetsov", "+79000000012"), "2222")
+  carol = bank.add_client(_make_client("Carol", "Volkova", "+79000000013"), "3333")
+
+  anna_basic = bank.open_account(BankAccount(owner=anna, balance=100.0))
+  anna_premium = bank.open_account(
+      PremiumAccount(owner=anna, balance=50.0, overdraft_limit=100.0, fixed_fee=1.5)
+  )
+  anna_savings = bank.open_account(
+      SavingsAccount(owner=anna, balance=500.0, min_balance=100.0)
+  )
+  boris_basic = bank.open_account(BankAccount(owner=boris, balance=0.0))
+  boris_rub = bank.open_account(
+      BankAccount(owner=boris, balance=0.0, currency=Currency.RUB)
+  )
+  boris_investment = bank.open_account(
+      InvestmentAccount(owner=boris, portfolio={"stocks": 500.0})
+  )
+  carol_basic = bank.open_account(BankAccount(owner=carol, balance=200.0))
+
+  # ------------------------------------------------------------------
+  # 11. Bank: deposit & withdraw
+  # ------------------------------------------------------------------
+  _section("Bank: deposit and withdraw")
+  assert bank.deposit(anna_basic.account_id, 10.5) is anna_basic
+  assert anna_basic.balance == 110.5, anna_basic.balance
+  assert bank.withdraw(anna_basic.account_id, 0.5) is anna_basic
+  assert anna_basic.balance == 110.0, anna_basic.balance
+  _info(f"Deposit 10.5 and withdraw 0.5: balance={anna_basic.balance}")
+
+  bank.withdraw(anna_premium.account_id, 10.0)
+  assert anna_premium.balance == 38.5, "premium withdraw must charge fixed fee"
+  bank.deposit(anna_premium.account_id, 11.5)
+  assert anna_premium.balance == 50.0, anna_premium.balance
+  _info("Bank.withdraw on premium account charges fixed fee 1.5")
+
+  _assert_unchanged(
+      InsufficientFundsError,
+      lambda: bank.withdraw(anna_savings.account_id, 450.0),
+      "bank withdraw below savings min_balance",
+      anna_savings,
+  )
+  for bad_amount in [0, -5.0, math.nan, "10", True]:
+    _assert_unchanged(
+        InvalidOperationError,
+        lambda a=bad_amount: bank.deposit(anna_basic.account_id, a),
+        f"bank deposit amount={bad_amount!r}",
+        anna_basic,
+    )
+    _assert_unchanged(
+        InvalidOperationError,
+        lambda a=bad_amount: bank.withdraw(anna_basic.account_id, a),
+        f"bank withdraw amount={bad_amount!r}",
+        anna_basic,
+    )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.deposit("missing", 10.0),
+      "bank deposit to unknown account",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.withdraw("missing", 10.0),
+      "bank withdraw from unknown account",
+  )
+
+  # ------------------------------------------------------------------
+  # 12. Bank: transfer
+  # ------------------------------------------------------------------
+  _section("Bank: successful transfers")
+  total_before = anna_basic.balance + boris_basic.balance
+  result = bank.transfer(anna_basic.account_id, boris_basic.account_id, 30.0)
+  assert result == (anna_basic, boris_basic)
+  assert _balances(anna_basic, boris_basic) == (80.0, 30.0)
+  assert anna_basic.balance + boris_basic.balance == total_before
+  _info(f"Transfer 30: sender={anna_basic.balance}, receiver={boris_basic.balance}, "
+        "total preserved")
+
+  bank.transfer(anna_premium.account_id, boris_basic.account_id, 100.0)
+  assert anna_premium.balance == -51.5, anna_premium.balance
+  assert boris_basic.balance == 130.0, boris_basic.balance
+  _info(f"Premium transfer 100 into overdraft (+fee 1.5): "
+        f"sender={anna_premium.balance}, receiver={boris_basic.balance}")
+
+  _section("Bank: failed transfers leave both balances unchanged")
+  _assert_unchanged(
+      InsufficientFundsError,
+      lambda: bank.transfer(anna_basic.account_id, boris_basic.account_id, 1000.0),
+      "transfer more than available funds",
+      anna_basic, boris_basic,
+  )
+  _assert_unchanged(
+      InsufficientFundsError,
+      lambda: bank.transfer(anna_premium.account_id, boris_basic.account_id, 50.0),
+      "premium transfer beyond overdraft_limit",
+      anna_premium, boris_basic,
+  )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.transfer(anna_basic.account_id, anna_basic.account_id, 10.0),
+      "transfer to the same account",
+      anna_basic,
+  )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.transfer(anna_basic.account_id, boris_rub.account_id, 10.0),
+      "transfer between different currencies",
+      anna_basic, boris_rub,
+  )
+  for bad_amount in [0, -5.0, math.inf, "10"]:
+    _assert_unchanged(
+        InvalidOperationError,
+        lambda a=bad_amount: bank.transfer(
+            anna_basic.account_id, boris_basic.account_id, a
+        ),
+        f"transfer amount={bad_amount!r}",
+        anna_basic, boris_basic,
+    )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.transfer(anna_basic.account_id, "missing", 10.0),
+      "transfer to unknown account",
+      anna_basic,
+  )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.transfer("missing", boris_basic.account_id, 10.0),
+      "transfer from unknown account",
+      boris_basic,
+  )
+
+  _section("Bank: frozen and closed accounts")
+  bank.freeze_account(boris_basic.account_id)
+  _assert_unchanged(
+      AccountFrozenError,
+      lambda: bank.transfer(anna_basic.account_id, boris_basic.account_id, 10.0),
+      "transfer to frozen account",
+      anna_basic, boris_basic,
+  )
+  _assert_unchanged(
+      AccountFrozenError,
+      lambda: bank.transfer(boris_basic.account_id, anna_basic.account_id, 10.0),
+      "transfer from frozen account",
+      anna_basic, boris_basic,
+  )
+  _assert_unchanged(
+      AccountFrozenError,
+      lambda: bank.deposit(boris_basic.account_id, 10.0),
+      "bank deposit to frozen account",
+      boris_basic,
+  )
+  _assert_unchanged(
+      AccountFrozenError,
+      lambda: bank.withdraw(boris_basic.account_id, 10.0),
+      "bank withdraw from frozen account",
+      boris_basic,
+  )
+  bank.unfreeze_account(boris_basic.account_id)
+
+  boris_closed = bank.open_account(BankAccount(owner=boris, balance=0.0))
+  bank.close_account(boris_closed.account_id)
+  _assert_unchanged(
+      AccountClosedError,
+      lambda: bank.transfer(anna_basic.account_id, boris_closed.account_id, 10.0),
+      "transfer to closed account",
+      anna_basic, boris_closed,
+  )
+
+  _section("Bank: transfers with InvestmentAccount use cash")
+  bank.transfer(anna_basic.account_id, boris_investment.account_id, 20.0)
+  assert boris_investment.cash == 20.0, boris_investment.cash
+  assert boris_investment.balance == 520.0, boris_investment.balance
+  bank.transfer(boris_investment.account_id, boris_basic.account_id, 10.0)
+  assert boris_investment.cash == 10.0, boris_investment.cash
+  _assert_unchanged(
+      InsufficientFundsError,
+      lambda: bank.transfer(
+          boris_investment.account_id, boris_basic.account_id, 50.0
+      ),
+      "transfer from investment more than cash (assets are not transferable)",
+      boris_investment, boris_basic,
+  )
+  bank.withdraw(boris_investment.account_id, 10.0)
+  assert boris_investment.cash == 0.0
+  assert boris_investment.portfolio["stocks"] == 500.0
+  _info(f"Investment cash after transfers and withdraw: {boris_investment.cash}, "
+        f"stocks untouched: {boris_investment.portfolio['stocks']}")
+
+  _section("Bank: money operations for blocked client")
+  for _ in range(Bank.MAX_FAILED_ATTEMPTS):
+    try:
+      bank.authenticate_client(carol.client_id, "0000")
+    except InvalidOperationError:
+      pass
+  assert carol.status == ClientStatus.BLOCKED
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.deposit(carol_basic.account_id, 10.0),
+      "deposit to blocked client's account",
+      carol_basic,
+  )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.withdraw(carol_basic.account_id, 10.0),
+      "withdraw from blocked client's account",
+      carol_basic,
+  )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.transfer(anna_basic.account_id, carol_basic.account_id, 10.0),
+      "transfer to blocked client",
+      anna_basic, carol_basic,
+  )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.transfer(carol_basic.account_id, anna_basic.account_id, 10.0),
+      "transfer from blocked client",
+      anna_basic, carol_basic,
+  )
+
+  # ------------------------------------------------------------------
+  # 13. Bank: money operations at night
+  # ------------------------------------------------------------------
+  _section("Bank: money operations are prohibited between 00:00 and 05:00")
+  clock.current = NIGHT_TIME
+  events_before = len(bank.suspicious_events)
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.deposit(anna_basic.account_id, 10.0),
+      "bank deposit at night",
+      anna_basic,
+  )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.withdraw(anna_basic.account_id, 10.0),
+      "bank withdraw at night",
+      anna_basic,
+  )
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.transfer(anna_basic.account_id, boris_basic.account_id, 10.0),
+      "bank transfer at night",
+      anna_basic, boris_basic,
+  )
+  night_events = bank.suspicious_events[events_before:]
+  assert [e.action for e in night_events] == ["deposit", "withdraw", "transfer"], (
+      night_events
+  )
+  assert all(
+      e.client_id == anna.client_id
+      and e.account_id == anna_basic.account_id
+      and e.timestamp == NIGHT_TIME
+      for e in night_events
+  ), night_events
+  _info(f"Night money operations logged as suspicious: {len(night_events)}")
+
+  clock.current = datetime(2026, 6, 15, 5, 0)
+  bank.deposit(anna_basic.account_id, 1.0)
+  _info(f"[OK] Deposit allowed at 05:00, balance={anna_basic.balance}")
 
 
 if __name__ == "__main__":
