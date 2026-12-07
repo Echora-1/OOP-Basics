@@ -378,18 +378,22 @@ def run_tests() -> None:
   # ------------------------------------------------------------------
   # 2. PremiumAccount
   # ------------------------------------------------------------------
-  _section("PremiumAccount valid flow & overdraft/fee")
+  _section("PremiumAccount valid flow & overdraft/fixed fee")
   premium = PremiumAccount(
       owner=owner,
       balance=200.0,
       withdrawal_limit=1000.0,
       overdraft_limit=300.0,
-      fee_rate=0.02,
+      fixed_fee=15.0,
       status=Status.ACTIVE,
       currency=Currency.EUR,
   )
+  assert premium.available_funds == 500.0, premium.available_funds
   premium.withdraw(200.0)
-  _info(f"After overdraft withdraw (200 + 2% fee): {premium._balance}")
+  assert premium.balance == -15.0, f"Unexpected premium balance: {premium.balance}"
+  assert premium.available_funds == 285.0, premium.available_funds
+  _info(f"After overdraft withdraw (200 + fixed fee 15): {premium.balance}")
+  assert "Fixed fee: 15.0 EUR" in str(premium)
 
   _assert_raises(
       InsufficientFundsError,
@@ -415,12 +419,101 @@ def run_tests() -> None:
         lambda lim=bad_limit: PremiumAccount(owner=owner, overdraft_limit=lim),
         f"PremiumAccount overdraft_limit={bad_limit!r}",
     )
-  for bad_fee in [-0.05, math.inf, -math.inf, math.nan, True]:
+  for bad_fee in [-0.05, math.inf, -math.inf, math.nan, True, "15"]:
     _assert_raises(
         InvalidOperationError,
-        lambda f=bad_fee: PremiumAccount(owner=owner, fee_rate=f),
-        f"PremiumAccount fee_rate={bad_fee!r}",
+        lambda f=bad_fee: PremiumAccount(owner=owner, fixed_fee=f),
+        f"PremiumAccount fixed_fee={bad_fee!r}",
     )
+  no_fee_premium = PremiumAccount(owner=owner, balance=100.0, fixed_fee=0)
+  no_fee_premium.withdraw(100.0)
+  assert no_fee_premium.balance == 0.0, no_fee_premium.balance
+  _info("[OK] PremiumAccount fixed_fee=0 allowed: withdraw without fee")
+
+  _section("PremiumAccount fee is fixed, not percentage")
+  fee_premium = PremiumAccount(owner=owner, balance=1000.0, fixed_fee=15.0)
+  assert fee_premium.withdrawal_fee(10.0) == fee_premium.withdrawal_fee(1000.0) == 15.0
+  fee_premium.withdraw(10.0)
+  assert fee_premium.balance == 975.0, fee_premium.balance
+  fee_premium.withdraw(100.0)
+  assert fee_premium.balance == 860.0, fee_premium.balance
+  _info(f"Withdraw 10 and 100 both charged 15.0 fee, balance: {fee_premium.balance}")
+
+  _section("PremiumAccount withdrawal_limit is checked before balance")
+  limited = PremiumAccount(
+      owner=owner,
+      balance=0.0,
+      withdrawal_limit=100.0,
+      overdraft_limit=0.0,
+      fixed_fee=0.0,
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: limited.withdraw(150.0),
+      "premium over withdrawal_limit with empty balance",
+  )
+  _assert_raises(
+      InsufficientFundsError,
+      lambda: limited.withdraw(50.0),
+      "premium within withdrawal_limit with empty balance",
+  )
+
+  _section("PremiumAccount overdraft boundary")
+  boundary = PremiumAccount(
+      owner=owner, balance=0.0, overdraft_limit=100.0, fixed_fee=1.5
+  )
+  _assert_raises(
+      InsufficientFundsError,
+      lambda: boundary.withdraw(99.0),
+      "premium 99 + fee 1.5 exceeds overdraft 100",
+  )
+  boundary.withdraw(98.5)
+  assert boundary.balance == -100.0, boundary.balance
+  assert boundary.available_funds == 0.0, boundary.available_funds
+  _info("[OK] Withdraw exactly up to overdraft_limit allowed, available_funds=0.0")
+
+  _section("available_funds for every account type")
+  for account, expected in [
+      (BankAccount(owner=owner, balance=500.0), 500.0),
+      (SavingsAccount(owner=owner, balance=1000.0, min_balance=100.0), 900.0),
+      (SavingsAccount(owner=owner, balance=50.0, min_balance=100.0), 0.0),
+      (PremiumAccount(owner=owner, balance=200.0, overdraft_limit=300.0), 500.0),
+      (PremiumAccount(owner=owner, balance=0.0, overdraft_limit=0.0), 0.0),
+      (InvestmentAccount(owner=owner, portfolio={"stocks": 300.0}), 300.0),
+  ]:
+    assert account.available_funds == expected, (
+        f"{type(account).__name__}: expected {expected}, got {account.available_funds}"
+    )
+    _info(f"[OK] {type(account).__name__}(balance={account.balance}) "
+          f"available_funds={account.available_funds}")
+
+  _section("Accounts without fee charge exact amount")
+  for account in [
+      BankAccount(owner=owner, balance=500.0),
+      SavingsAccount(owner=owner, balance=500.0, min_balance=100.0),
+  ]:
+    assert account.withdrawal_fee(100.0) == 0.0
+    account.withdraw(100.0)
+    assert account.balance == 400.0, f"{type(account).__name__}: {account.balance}"
+  exact_savings = SavingsAccount(owner=owner, balance=300.0, min_balance=100.0)
+  exact_savings.withdraw(200.0)
+  assert exact_savings.balance == 100.0, exact_savings.balance
+  _info("[OK] Savings withdraw exactly down to min_balance allowed")
+
+  _section("Fractional amounts keep cents")
+  cents = BankAccount(owner=owner, balance=100.0)
+  cents.deposit(0.25)
+  assert cents.balance == 100.25, f"deposit 0.25: {cents.balance!r}"
+  cents.withdraw(10.4)
+  assert cents.balance == 89.85, f"withdraw 10.4: {cents.balance!r}"
+  float_drift = BankAccount(owner=owner, balance=0.3)
+  float_drift.withdraw(0.1)
+  assert float_drift.balance == 0.2, f"0.3 - 0.1: {float_drift.balance!r}"
+  premium_cents = PremiumAccount(owner=owner, balance=10.0, fixed_fee=1.5)
+  premium_cents.withdraw(5.25)
+  assert premium_cents.balance == 3.25, f"premium 10 - 5.25 - 1.5: {premium_cents.balance!r}"
+  _info(f"[OK] Cents preserved: {cents.balance}, {float_drift.balance}, "
+        f"{premium_cents.balance}")
 
   # ------------------------------------------------------------------
   # 3. InvestmentAccount

@@ -67,24 +67,39 @@ class BankAccount(AbstractAccount):
     )
     self.currency = normalized_currency
 
-  def deposit(self, amount: float) -> None:
+  def _ensure_can_operate(self, action: str) -> None:
     if self.status == Status.CLOSED:
-      raise AccountClosedError("Account is closed; deposit is not allowed.")
+      raise AccountClosedError(f"Account is closed; {action} is not allowed.")
     if self.status == Status.FROZEN:
-      raise AccountFrozenError("Account is frozen; deposit is not allowed.")
+      raise AccountFrozenError(f"Account is frozen; {action} is not allowed.")
+
+  def deposit(self, amount: float) -> None:
+    self._ensure_can_operate("deposit")
     normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
 
-    self._balance += normalized_amount
+    self._balance = round(self._balance + normalized_amount, 2)
+
+  @property
+  def available_funds(self) -> float:
+    return self.balance
+
+  def withdrawal_fee(self, amount: float) -> float:
+    return 0.0
+
+  def _validate_withdrawal(self, amount: float) -> None:
+    pass
 
   def withdraw(self, amount: float) -> None:
-    if self.status == Status.CLOSED:
-      raise AccountClosedError("Account is closed; withdrawal is not allowed.")
-    if self.status == Status.FROZEN:
-      raise AccountFrozenError("Account is frozen; withdrawal is not allowed.")
+    self._ensure_can_operate("withdrawal")
     normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
-    if normalized_amount > self._balance:
-      raise InsufficientFundsError("Insufficient funds for withdrawal.")
-    self._balance -= normalized_amount
+    self._validate_withdrawal(normalized_amount)
+    fee = self.withdrawal_fee(normalized_amount)
+    normalized_amount_with_fee = round(normalized_amount + fee, 2)
+    if normalized_amount_with_fee > self.available_funds:
+      raise InsufficientFundsError(
+        f"Insufficient funds: requested {normalized_amount_with_fee} (incl. fee {fee}), available {self.available_funds}."
+      )
+    self._balance = round(self._balance - normalized_amount_with_fee, 2)
 
   def get_account_info(self) -> dict:
     return {
@@ -130,10 +145,7 @@ class SavingsAccount(BankAccount):
     self.interest_monthly_rate = normalized_interest_monthly_rate
 
   def apply_monthly_interest(self) -> None:
-    if self.status == Status.CLOSED:
-      raise AccountClosedError("Account is closed; interest cannot be applied.")
-    if self.status == Status.FROZEN:
-      raise AccountFrozenError("Account is frozen; interest cannot be applied.")
+    self._ensure_can_operate("interest")
     if self._balance < self.min_balance:
       raise InvalidOperationError(
         f"Balance must be at least minimum balance ({self.min_balance}) to apply interest."
@@ -141,17 +153,9 @@ class SavingsAccount(BankAccount):
     # Very small rates on low balances may round to zero due to float and 2 decimal rounding.
     self._balance = round(self._balance + (self._balance * self.interest_monthly_rate), 2)
 
-  def withdraw(self, amount: float) -> None:
-    if self.status == Status.CLOSED:
-      raise AccountClosedError("Account is closed; withdrawal is not allowed.")
-    if self.status == Status.FROZEN:
-      raise AccountFrozenError("Account is frozen; withdrawal is not allowed.")
-    normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
-    if self._balance - normalized_amount < self.min_balance:
-      raise InsufficientFundsError(
-        f"Balance cannot fall below minimum balance ({self.min_balance})."
-      )
-    super().withdraw(normalized_amount)
+  @property
+  def available_funds(self) -> float:
+    return max(0.0, round(self._balance - self.min_balance, 2))
 
   def get_account_info(self) -> dict:
     info = super().get_account_info()
@@ -179,11 +183,11 @@ class PremiumAccount(BankAccount):
     currency: Currency | str = Currency.USD,
     withdrawal_limit: float = 10000.0,
     overdraft_limit: float = 100.0,
-    fee_rate: float = 0.01, # Decimal fraction (0.01 = 1%)
+    fixed_fee: float = 1.5,
   ) -> None:
     normalized_withdrawal_limit = _coerce_finite_number(withdrawal_limit, "withdrawal_limit", allow_zero=False)
     normalized_overdraft_limit = _coerce_finite_number(overdraft_limit, "overdraft_limit")
-    normalized_fee_rate = _coerce_finite_number(fee_rate, "fee_rate")
+    normalized_fixed_fee = _coerce_finite_number(fixed_fee, "fixed_fee")
 
     super().__init__(
       account_id=account_id,
@@ -194,45 +198,35 @@ class PremiumAccount(BankAccount):
     )
     self.withdrawal_limit = normalized_withdrawal_limit
     self.overdraft_limit = normalized_overdraft_limit
-    self.fee_rate = normalized_fee_rate
+    self.fixed_fee = normalized_fixed_fee
 
-  def withdraw(self, amount: float) -> None:
-    if self.status == Status.CLOSED:
-      raise AccountClosedError("Account is closed; withdrawal is not allowed.")
-    if self.status == Status.FROZEN:
-      raise AccountFrozenError("Account is frozen; withdrawal is not allowed.")
+  @property
+  def available_funds(self) -> float:
+    return max(0.0, round(self._balance + self.overdraft_limit, 2))
 
-    normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
+  def withdrawal_fee(self, amount: float) -> float:
+    return self.fixed_fee
 
-    if normalized_amount > self.withdrawal_limit:
+  def _validate_withdrawal(self, amount: float) -> None:
+    if amount > self.withdrawal_limit:
       raise InvalidOperationError(
-        f"Withdrawal amount ({normalized_amount}) exceeds withdrawal limit ({self.withdrawal_limit})."
+        f"Withdrawal amount ({amount}) exceeds withdrawal limit ({self.withdrawal_limit})."
       )
-
-    fee = round(normalized_amount * self.fee_rate, 2)
-    total_withdrawal = round(normalized_amount + fee, 2)
-
-    if self._balance - total_withdrawal < -self.overdraft_limit:
-      raise InsufficientFundsError(
-        f"Insufficient funds including overdraft limit ({self.overdraft_limit})."
-      )
-    self._balance = round(self._balance - total_withdrawal, 2)
 
   def get_account_info(self) -> dict:
     info = super().get_account_info()
     info["withdrawal_limit"] = self.withdrawal_limit
     info["overdraft_limit"] = self.overdraft_limit
-    info["fee_rate"] = self.fee_rate
+    info["fixed_fee"] = self.fixed_fee
     return info
 
   def __str__(self) -> str:
     base_str = super().__str__()
-    fee_percent = round(self.fee_rate * 100, 2)
     return (
       f"{base_str}\n"
       f"Withdrawal limit: {self.withdrawal_limit}\n"
       f"Overdraft limit: {self.overdraft_limit}\n"
-      f"Fee rate: {fee_percent}%"
+      f"Fixed fee: {self.fixed_fee} {self.currency.value}"
     )
 
 
@@ -282,30 +276,25 @@ class InvestmentAccount(BankAccount):
 
     self.portfolio = normalized_portfolio
 
-
-  def deposit(self, amount: float, asset_type: str | None = None) -> None:
-    if self.status == Status.CLOSED:
-      raise AccountClosedError("Account is closed; deposit is not allowed.")
-    if self.status == Status.FROZEN:
-      raise AccountFrozenError("Account is frozen; deposit is not allowed.")
+  @staticmethod
+  def _validate_asset_type(asset_type: str | None, action: str) -> None:
     if asset_type is None:
-      raise InvalidOperationError("Asset type must be specified for deposit.")
+      raise InvalidOperationError(f"Asset type must be specified for {action}.")
     if asset_type not in ALLOWED_ASSET_TYPES:
       raise InvalidOperationError(f"Unsupported asset type: {asset_type}.")
+
+  def deposit(self, amount: float, asset_type: str | None = None) -> None:
+    self._ensure_can_operate("deposit")
+    self._validate_asset_type(asset_type, "deposit")
     normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
 
     self.portfolio[asset_type] = round(self.portfolio[asset_type] + normalized_amount, 2)
     self._balance = round(sum(self.portfolio.values()), 2)
 
   def withdraw(self, amount: float, asset_type: str | None = None) -> None:
-    if self.status == Status.CLOSED:
-      raise AccountClosedError("Account is closed; withdrawal is not allowed.")
-    if self.status == Status.FROZEN:
-      raise AccountFrozenError("Account is frozen; withdrawal is not allowed.")
-    if asset_type is None:
-      raise InvalidOperationError("Asset type must be specified for withdrawal.")
-    if asset_type not in ALLOWED_ASSET_TYPES:
-      raise InvalidOperationError(f"Unsupported asset type: {asset_type}.")
+    self._ensure_can_operate("withdrawal")
+    self._validate_asset_type(asset_type, "withdrawal")
+
     normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
 
     if self.portfolio[asset_type] < normalized_amount:
