@@ -99,11 +99,11 @@ class BankAccount(AbstractAccount):
   def __str__(self):
       info = self.get_account_info()
       return (
-        f"{info["account_type"]}\n"
-        f"Owner: {info["owner"]}\n"
-        f"Account: {info["account_id"][-4:]}\n"
-        f"Status: {info["status"]}\n"
-        f"Balance: {info["balance"]} {info["currency"]}"
+        f"{info['account_type']}\n"
+        f"Owner: {info['owner']}\n"
+        f"Account: {info['account_id'][-4:]}\n"
+        f"Status: {info['status']}\n"
+        f"Balance: {info['balance']} {info['currency']}"
       )
 
 class SavingsAccount(BankAccount):
