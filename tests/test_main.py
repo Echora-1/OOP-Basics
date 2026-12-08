@@ -17,6 +17,9 @@ from src.models import (
   PremiumAccount,
   SavingsAccount,
   Status,
+  Transaction,
+  TransactionStatus,
+  TransactionType,
 )
 
 _COLORS = {
@@ -668,6 +671,7 @@ def run_tests() -> None:
 
   run_bank_tests()
   run_bank_money_tests()
+  run_transaction_tests()
 
   print(_colorize("\nAll checks passed!", "green", "bold"))
 
@@ -1378,6 +1382,187 @@ def run_bank_money_tests() -> None:
   clock.current = datetime(2026, 6, 15, 5, 0)
   bank.deposit(anna_basic.account_id, 1.0)
   _info(f"[OK] Deposit allowed at 05:00, balance={anna_basic.balance}")
+
+
+
+def _transaction_state(tx: Transaction) -> tuple:
+  return (tx.status, tx.fee, tx.failure_reason, tx.processed_at)
+
+
+def run_transaction_tests() -> None:
+  clock = _FakeClock(DAY_TIME)
+
+  # ------------------------------------------------------------------
+  # 14. Transaction: creation
+  # ------------------------------------------------------------------
+  _section("Transaction: creation for every type")
+  deposit = Transaction("deposit", 100, "usd", to_account_id=" acc-2 ", clock=clock)
+  withdrawal = Transaction(
+      TransactionType.WITHDRAWAL, 50.5, Currency.EUR, from_account_id="acc-1",
+      clock=clock,
+  )
+  transfer = Transaction("transfer", 30, "USD", "acc-1", "acc-2", clock=clock)
+  external = Transaction(
+      "external_transfer", 20, "USD", "acc-1", "EXT-DE-001", clock=clock
+  )
+  for tx, expected_type, expected_from, expected_to in [
+      (deposit, TransactionType.DEPOSIT, None, "acc-2"),
+      (withdrawal, TransactionType.WITHDRAWAL, "acc-1", None),
+      (transfer, TransactionType.TRANSFER, "acc-1", "acc-2"),
+      (external, TransactionType.EXTERNAL_TRANSFER, "acc-1", "EXT-DE-001"),
+  ]:
+    assert tx.transaction_type == expected_type
+    assert (tx.from_account_id, tx.to_account_id) == (expected_from, expected_to)
+    assert tx.status == TransactionStatus.PENDING
+    assert tx.fee == 0.0
+    assert tx.failure_reason is None and tx.processed_at is None
+    assert tx.created_at == DAY_TIME
+    assert len(tx.transaction_id) == 32
+    _info(f"[OK] {tx}")
+  assert deposit.amount == 100.0 and deposit.currency == Currency.USD
+  assert withdrawal.amount == 50.5 and withdrawal.currency == Currency.EUR
+  assert len({tx.transaction_id for tx in (deposit, withdrawal, transfer, external)}) == 4
+
+  custom = Transaction(
+      "deposit", 10, "USD", to_account_id="acc-2", transaction_id="  tx-001 "
+  )
+  assert custom.transaction_id == "tx-001"
+  _info("[OK] Custom transaction_id is normalized")
+  for bad_id in ["", "   ", 123]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_id: Transaction(
+            "deposit", 10, "USD", to_account_id="acc-2", transaction_id=v
+        ),
+        f"Transaction transaction_id={bad_id!r}",
+    )
+  _assert_raises(
+      TypeError,
+      lambda: Transaction("deposit", 10, "USD", None, "acc-2", clock, "tx-1"),
+      "Transaction clock/transaction_id are keyword-only",
+  )
+
+  _section("Transaction: invalid type, amount and currency")
+  for bad_type in ["refund", "", 1, None]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_type: Transaction(v, 10, "USD", to_account_id="acc-2"),
+        f"Transaction transaction_type={bad_type!r}",
+    )
+  for bad_amount in [0, -10, math.inf, math.nan, True, "10"]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_amount: Transaction("deposit", v, "USD", to_account_id="acc-2"),
+        f"Transaction amount={bad_amount!r}",
+    )
+  for bad_currency in ["GBP", "", None]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_currency: Transaction("deposit", 10, v, to_account_id="acc-2"),
+        f"Transaction currency={bad_currency!r}",
+    )
+
+  _section("Transaction: parties depend on type")
+  assert set(Transaction._REQUIRED_PARTIES) == set(TransactionType), (
+      "every TransactionType must have a parties rule"
+  )
+  for transaction_type, from_id, to_id, label in [
+      ("deposit", None, None, "deposit without receiver"),
+      ("deposit", "acc-1", "acc-2", "deposit with sender"),
+      ("withdrawal", None, None, "withdrawal without sender"),
+      ("withdrawal", "acc-1", "acc-2", "withdrawal with receiver"),
+      ("transfer", "acc-1", None, "transfer without receiver"),
+      ("transfer", None, "acc-2", "transfer without sender"),
+      ("external_transfer", "acc-1", None, "external transfer without receiver"),
+      ("transfer", "acc-1", "acc-1", "transfer to the same account"),
+      ("transfer", "acc-1", " acc-1 ", "transfer to the same account after strip"),
+      ("transfer", "", "acc-2", "transfer with empty sender"),
+      ("transfer", "acc-1", "   ", "transfer with blank receiver"),
+      ("transfer", 1, "acc-2", "transfer with non-str sender"),
+  ]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda t=transaction_type, f=from_id, r=to_id: Transaction(t, 10, "USD", f, r),
+        label,
+    )
+
+  _section("Transaction: fields are read-only")
+  for attr, value in [
+      ("status", TransactionStatus.COMPLETED),
+      ("amount", 1.0),
+      ("fee", 1.0),
+      ("transaction_id", "hacked"),
+      ("to_account_id", "acc-9"),
+  ]:
+    _assert_raises(
+        AttributeError,
+        lambda a=attr, v=value: setattr(deposit, a, v),
+        f"set Transaction.{attr}",
+    )
+
+  # ------------------------------------------------------------------
+  # 15. Transaction: status transitions
+  # ------------------------------------------------------------------
+  _section("Transaction: allowed transitions")
+  processed_time = datetime(2026, 6, 15, 12, 5)
+  clock.current = processed_time
+
+  transfer.complete(fee=1.5)
+  assert transfer.status == TransactionStatus.COMPLETED
+  assert transfer.fee == 1.5 and transfer.failure_reason is None
+  assert transfer.processed_at == processed_time
+  assert transfer.created_at == DAY_TIME
+  _info(f"[OK] complete: {transfer}")
+
+  deposit.complete()
+  assert deposit.status == TransactionStatus.COMPLETED and deposit.fee == 0.0
+  _info(f"[OK] complete without fee: {deposit}")
+
+  withdrawal.fail("  Insufficient funds ")
+  assert withdrawal.status == TransactionStatus.REJECTED
+  assert withdrawal.failure_reason == "Insufficient funds"
+  assert withdrawal.processed_at == processed_time and withdrawal.fee == 0.0
+  _info(f"[OK] fail: {withdrawal}")
+
+  external.cancel()
+  assert external.status == TransactionStatus.CANCELLED
+  assert external.processed_at == processed_time and external.failure_reason is None
+  _info(f"[OK] cancel: {external}")
+
+  _section("Transaction: invalid arguments do not change state")
+  pending = Transaction("withdrawal", 10, "USD", "acc-1", clock=clock)
+  for bad_fee in [-1.0, math.inf, math.nan, True, "1"]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_fee: pending.complete(fee=v),
+        f"complete fee={bad_fee!r}",
+    )
+  for bad_reason in ["", "   ", None, 42]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_reason: pending.fail(v),
+        f"fail reason={bad_reason!r}",
+    )
+  assert _transaction_state(pending) == (TransactionStatus.PENDING, 0.0, None, None)
+  _info("[OK] Transaction is still PENDING after invalid complete/fail")
+
+  _section("Transaction: forbidden transitions from final statuses")
+  for final_tx in (transfer, withdrawal, external):
+    before = _transaction_state(final_tx)
+    for action_name, action in [
+        ("complete", lambda tx=final_tx: tx.complete(fee=2.0)),
+        ("fail", lambda tx=final_tx: tx.fail("late failure")),
+        ("cancel", lambda tx=final_tx: tx.cancel()),
+    ]:
+      _assert_raises(
+          InvalidOperationError,
+          action,
+          f"{action_name} {final_tx.status.value} transaction",
+      )
+    assert _transaction_state(final_tx) == before, (
+        f"{final_tx.status.value} transaction changed: {before} -> "
+        f"{_transaction_state(final_tx)}"
+    )
 
 
 if __name__ == "__main__":

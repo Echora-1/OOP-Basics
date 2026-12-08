@@ -18,3 +18,17 @@ class Currency(Enum):
 class ClientStatus(Enum):
     ACTIVE = "ACTIVE"
     BLOCKED = "BLOCKED"
+
+
+class TransactionType(Enum):
+    DEPOSIT = "DEPOSIT"
+    WITHDRAWAL = "WITHDRAWAL"
+    TRANSFER = "TRANSFER"
+    EXTERNAL_TRANSFER = "EXTERNAL_TRANSFER"
+
+
+class TransactionStatus(Enum):
+    PENDING = "PENDING"
+    COMPLETED = "COMPLETED"
+    REJECTED = "REJECTED"
+    CANCELLED = "CANCELLED"
