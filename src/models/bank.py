@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, TypeVar
 
 from .accounts import (
   BankAccount,
@@ -13,6 +13,8 @@ from .client import Client
 from .enums import ClientStatus, Currency, Status
 from .exceptions import InvalidOperationError
 from .validators import _coerce_enum, _normalize_non_empty_str, _normalize_pin
+
+AccountT = TypeVar("AccountT", bound=BankAccount)
 
 
 @dataclass(frozen=True)
@@ -127,7 +129,7 @@ class Bank:
       raise InvalidOperationError(f"Account '{account_id}' not found.")
     return account
 
-  def open_account(self, account: BankAccount) -> BankAccount:
+  def open_account(self, account: AccountT) -> AccountT:
     if not isinstance(account, BankAccount):
       raise InvalidOperationError(
           f"Invalid account: expected BankAccount, got {type(account).__name__}."
