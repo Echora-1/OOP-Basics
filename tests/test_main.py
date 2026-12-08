@@ -1,9 +1,11 @@
 import math
+import operator
 import os
 import sys
 from datetime import date, datetime, timedelta
 
 from src.models import (
+  DEFAULT_RATES,
   AccountClosedError,
   AccountFrozenError,
   Bank,
@@ -11,6 +13,7 @@ from src.models import (
   Client,
   ClientStatus,
   Currency,
+  CurrencyConverter,
   InsufficientFundsError,
   InvalidOperationError,
   InvestmentAccount,
@@ -672,6 +675,7 @@ def run_tests() -> None:
   run_bank_tests()
   run_bank_money_tests()
   run_transaction_tests()
+  run_currency_tests()
 
   print(_colorize("\nAll checks passed!", "green", "bold"))
 
@@ -1563,6 +1567,157 @@ def run_transaction_tests() -> None:
         f"{final_tx.status.value} transaction changed: {before} -> "
         f"{_transaction_state(final_tx)}"
     )
+
+
+
+SIMPLE_RATES = {
+    Currency.USD: 1.0,
+    Currency.EUR: 2.0,
+    Currency.RUB: 100.0,
+    Currency.KZT: 500.0,
+    Currency.CNY: 10.0,
+}
+
+
+def run_currency_tests() -> None:
+  # ------------------------------------------------------------------
+  # 16. CurrencyConverter: conversion
+  # ------------------------------------------------------------------
+  _section("CurrencyConverter: default rates")
+  default = CurrencyConverter()
+  assert default.base_currency == Currency.USD
+  assert default.rates == dict(DEFAULT_RATES)
+  assert default.convert(100, Currency.USD, Currency.RUB) == 7750.0
+  assert default.convert(1, "RUB", "USD") == 0.01, "rounded to cents"
+  _info(f"[OK] 100 USD = {default.convert(100, 'USD', 'RUB')} RUB, "
+        f"100 USD = {default.convert(100, 'USD', 'EUR')} EUR")
+
+  _section("CurrencyConverter: conversion through base currency")
+  converter = CurrencyConverter(SIMPLE_RATES)
+  for amount, from_cur, to_cur, expected in [
+      (10, Currency.USD, Currency.EUR, 20.0),
+      (20, Currency.EUR, Currency.USD, 10.0),
+      (50, Currency.EUR, Currency.RUB, 2500.0),
+      (1000, Currency.RUB, Currency.KZT, 5000.0),
+      (25.5, Currency.CNY, Currency.USD, 2.55),
+      (123.45, Currency.RUB, Currency.RUB, 123.45),
+      (0, Currency.USD, Currency.RUB, 0.0),
+  ]:
+    result = converter.convert(amount, from_cur, to_cur)
+    assert result == expected, (
+        f"{amount} {from_cur.value} -> {to_cur.value}: expected {expected}, got {result}"
+    )
+    _info(f"[OK] {amount} {from_cur.value} = {result} {to_cur.value}")
+
+  assert converter.convert(10, "usd", " eur ") == 20.0
+  _info("[OK] String currency codes are accepted")
+
+  _section("CurrencyConverter: get_rate is consistent")
+  assert converter.get_rate("USD", "RUB") == 100.0
+  assert converter.get_rate("RUB", "USD") == 0.01
+  assert converter.get_rate("EUR", "KZT") == 250.0
+  for from_cur in Currency:
+    assert default.get_rate(from_cur, from_cur) == 1.0
+    for to_cur in Currency:
+      product = default.get_rate(from_cur, to_cur) * default.get_rate(to_cur, from_cur)
+      assert math.isclose(product, 1.0), f"{from_cur.value}<->{to_cur.value}: {product}"
+  _info("[OK] rate(A->B) * rate(B->A) == 1 for every pair, rate(A->A) == 1")
+
+  round_trip = default.convert(default.convert(100, "USD", "RUB"), "RUB", "USD")
+  assert abs(round_trip - 100) <= 0.01, round_trip
+  _info(f"[OK] Round trip 100 USD -> RUB -> USD = {round_trip}")
+
+  other_base = CurrencyConverter(
+      {"EUR": 1, "USD": 0.5, "RUB": 50, "KZT": 250, "CNY": 5}, base_currency="EUR"
+  )
+  assert other_base.base_currency == Currency.EUR
+  assert other_base.convert(10, "USD", "EUR") == 20.0
+  _info("[OK] Non-USD base currency works")
+
+  # ------------------------------------------------------------------
+  # 17. CurrencyConverter: validation and immutability
+  # ------------------------------------------------------------------
+  _section("CurrencyConverter: invalid convert arguments")
+  for bad_amount in [-1.0, math.inf, math.nan, True, "10", None]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_amount: converter.convert(v, "USD", "EUR"),
+        f"convert amount={bad_amount!r}",
+    )
+  for bad_currency in ["GBP", "", None, 1]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_currency: converter.convert(10, v, "USD"),
+        f"convert from_currency={bad_currency!r}",
+    )
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_currency: converter.get_rate("USD", v),
+        f"get_rate to_currency={bad_currency!r}",
+    )
+
+  _section("CurrencyConverter: invalid rates")
+  for bad_rates in [[1, 2], "USD=1", None]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda r=bad_rates: CurrencyConverter(r),
+        f"rates={bad_rates!r}",
+    )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: CurrencyConverter({"USD": 1.0, "RUB": 77.5, "EUR": 0.86}),
+      "rates missing KZT and CNY",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: CurrencyConverter({**SIMPLE_RATES, "GBP": 0.8}),
+      "rates with unsupported currency",
+  )
+  for bad_rate in [0, -1.0, math.inf, math.nan, True, "77.5"]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda r=bad_rate: CurrencyConverter({**SIMPLE_RATES, Currency.RUB: r}),
+        f"RUB rate={bad_rate!r}",
+    )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: CurrencyConverter({**SIMPLE_RATES, Currency.USD: 2.0}),
+      "base currency USD with rate 2.0",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: CurrencyConverter(SIMPLE_RATES, base_currency="RUB"),
+      "base currency RUB with rate 100.0",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: CurrencyConverter(SIMPLE_RATES, base_currency="GBP"),
+      "unsupported base currency",
+  )
+
+  _section("CurrencyConverter: rates cannot be changed from outside")
+  _assert_raises(
+      TypeError,
+      lambda: operator.setitem(DEFAULT_RATES, Currency.RUB, 1000.0),
+      "modify DEFAULT_RATES",
+  )
+  assert DEFAULT_RATES[Currency.RUB] == 77.5
+
+  source = dict(SIMPLE_RATES)
+  isolated = CurrencyConverter(source)
+  source[Currency.RUB] = 1.0
+  assert isolated.get_rate("USD", "RUB") == 100.0, "converter must copy input rates"
+
+  exposed = isolated.rates
+  exposed[Currency.RUB] = 1.0
+  assert isolated.get_rate("USD", "RUB") == 100.0, "rates property must return a copy"
+
+  _assert_raises(
+      AttributeError,
+      lambda: setattr(isolated, "base_currency", Currency.EUR),
+      "set CurrencyConverter.base_currency",
+  )
+  _info("[OK] Input dict and rates property are copies; base_currency is read-only")
 
 
 if __name__ == "__main__":

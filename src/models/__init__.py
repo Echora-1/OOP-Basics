@@ -8,6 +8,7 @@ from .accounts import (
 )
 from .bank import Bank, SuspiciousActivity
 from .client import Client
+from .currency import DEFAULT_RATES, CurrencyConverter
 from .enums import (
   ClientStatus,
   Currency,
@@ -26,6 +27,7 @@ from .validators import MAX_CLIENT_AGE, MIN_CLIENT_AGE
 
 __all__ = [
   "ALLOWED_ASSET_TYPES",
+  "DEFAULT_RATES",
   "MAX_CLIENT_AGE",
   "MIN_CLIENT_AGE",
   "AbstractAccount",
@@ -36,6 +38,7 @@ __all__ = [
   "Client",
   "ClientStatus",
   "Currency",
+  "CurrencyConverter",
   "InsufficientFundsError",
   "InvalidOperationError",
   "InvestmentAccount",
