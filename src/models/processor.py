@@ -1,0 +1,256 @@
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
+
+from .accounts import BankAccount
+from .currency import CurrencyConverter
+from .enums import Currency, TransactionPriority, TransactionStatus, TransactionType
+from .exceptions import InvalidOperationError, TransientError
+from .transaction import Transaction
+from .transaction_queue import TransactionQueue
+from .validators import _coerce_enum, _ensure_instance, _normalize_non_empty_str
+
+if TYPE_CHECKING:
+  from .bank import Bank
+
+
+@dataclass(frozen=True)
+class ProcessingFailure:
+  transaction_id: str
+  timestamp: datetime
+  attempt: int
+  error_type: str
+  message: str
+  will_retry: bool = False
+
+
+class TransactionProcessor:
+  MAX_ATTEMPTS = 3
+  RETRY_BASE_DELAY = timedelta(minutes=1)
+  EXTERNAL_TRANSFER_FEE = 5.0
+
+  def __init__(
+      self,
+      bank: "Bank",
+      converter: CurrencyConverter,
+      queue: TransactionQueue,
+      *,
+      clock: Callable[[], datetime] = datetime.now,
+  ) -> None:
+    # bank is not validated with isinstance: Bank creates the processor itself,
+    # and importing Bank at runtime would create a circular import.
+    self._bank = bank
+    self._converter = _ensure_instance(converter, CurrencyConverter, "converter")
+    self._queue = _ensure_instance(queue, TransactionQueue, "queue")
+    self._clock = clock
+    self._error_log: list[ProcessingFailure] = []
+    self._attempts: dict[str, int] = {}
+    self._priorities: dict[str, TransactionPriority] = {}
+    self._handlers: dict[TransactionType, Callable[[Transaction], float]] = {
+        TransactionType.DEPOSIT: self._execute_deposit,
+        TransactionType.WITHDRAWAL: self._execute_withdrawal,
+        TransactionType.TRANSFER: self._execute_transfer,
+        TransactionType.EXTERNAL_TRANSFER: self._execute_external_transfer,
+    }
+
+  @property
+  def error_log(self) -> list[ProcessingFailure]:
+    return list(self._error_log)
+
+  def process(self, transaction: Transaction) -> Transaction:
+    self._ensure_processable(transaction)
+    try:
+      fee = self._execute(transaction)
+    except Exception as exc:
+      self._reject(transaction, exc, attempt=1)
+      raise
+    self._complete(transaction, fee)
+    return transaction
+
+  def schedule(
+      self,
+      transaction: Transaction,
+      priority: TransactionPriority | str = TransactionPriority.MEDIUM,
+      scheduled_at: datetime | str | None = None,
+  ) -> Transaction:
+    normalized_priority = _coerce_enum(priority, TransactionPriority, "priority")
+    self._queue.add(transaction, normalized_priority, scheduled_at)
+    # The queue returns only the transaction, so the priority is remembered
+    # here to re-enqueue retries with the same priority.
+    self._priorities[transaction.transaction_id] = normalized_priority
+    return transaction
+
+  def cancel(self, transaction_id: str) -> None:
+    normalized_transaction_id = _normalize_non_empty_str(transaction_id, "transaction_id")
+    self._queue.cancel(normalized_transaction_id)
+    self._forget(normalized_transaction_id)
+
+  def process_scheduled(self) -> list[Transaction]:
+    """Process every transaction ready at clock() and return the finished ones.
+    Transactions put back for a retry are not included in the result.
+    """
+    now = self._clock()
+    finished: list[Transaction] = []
+
+    while (transaction := self._queue.pop_ready(now)) is not None:
+      transaction_id = transaction.transaction_id
+      attempt = self._attempts.get(transaction_id, 0) + 1
+      try:
+        fee = self._execute(transaction)
+      except TransientError as exc:
+        if attempt < self.MAX_ATTEMPTS:
+          self._retry_later(transaction, exc, attempt, now)
+          continue
+        self._reject(transaction, exc, attempt)
+      except Exception as exc:
+        self._reject(transaction, exc, attempt)
+      else:
+        self._complete(transaction, fee)
+      finished.append(transaction)
+
+    return finished
+
+  def _ensure_processable(self, transaction: Transaction) -> None:
+    _ensure_instance(transaction, Transaction, "transaction")
+    if transaction.status != TransactionStatus.PENDING:
+      raise InvalidOperationError(
+          f"Cannot process transaction '{transaction.transaction_id[:8]}' with status "
+          f"{transaction.status.value}; only PENDING transactions can be processed."
+      )
+
+  def _execute(self, transaction: Transaction) -> float:
+    return self._handlers[transaction.transaction_type](transaction)
+
+  def _complete(self, transaction: Transaction, fee: float) -> None:
+    transaction.complete(fee)
+    self._forget(transaction.transaction_id)
+
+  def _reject(self, transaction: Transaction, exc: Exception, attempt: int) -> None:
+    self._log_failure(transaction, exc, attempt, will_retry=False)
+    transaction.fail(str(exc) or type(exc).__name__)
+    self._forget(transaction.transaction_id)
+
+  def _retry_later(
+      self, transaction: Transaction, exc: Exception, attempt: int, now: datetime
+  ) -> None:
+    transaction_id = transaction.transaction_id
+    self._log_failure(transaction, exc, attempt, will_retry=True)
+    self._attempts[transaction_id] = attempt
+    self._queue.add(
+        transaction,
+        self._priorities.get(transaction_id, TransactionPriority.MEDIUM),
+        now + self.RETRY_BASE_DELAY * 2 ** (attempt - 1),
+    )
+
+  def _log_failure(
+      self, transaction: Transaction, exc: Exception, attempt: int, *, will_retry: bool
+  ) -> None:
+    self._error_log.append(
+        ProcessingFailure(
+            transaction_id=transaction.transaction_id,
+            timestamp=self._clock(),
+            attempt=attempt,
+            error_type=type(exc).__name__,
+            message=str(exc),
+            will_retry=will_retry,
+        )
+    )
+
+  def _forget(self, transaction_id: str) -> None:
+    self._attempts.pop(transaction_id, None)
+    self._priorities.pop(transaction_id, None)
+
+  def _execute_deposit(self, transaction: Transaction) -> float:
+    account = self._get_account_for(self._receiver_id(transaction), "deposit")
+    account.deposit(self._convert(transaction.amount, transaction.currency, account.currency))
+    return 0.0
+
+  def _execute_withdrawal(self, transaction: Transaction) -> float:
+    account = self._get_account_for(self._sender_id(transaction), "withdraw")
+    self._ensure_sender_currency(transaction, account)
+    fee = account.withdrawal_fee(transaction.amount)
+    account.withdraw(transaction.amount)
+    return fee
+
+  def _execute_transfer(self, transaction: Transaction) -> float:
+    sender = self._get_account_for(self._sender_id(transaction), "transfer")
+    receiver = self._bank.get_operable_account(self._receiver_id(transaction), "transfer")
+    sender.ensure_can_operate("transfer")
+    receiver.ensure_can_operate("transfer")
+    self._ensure_sender_currency(transaction, sender)
+
+    received_amount = self._convert(transaction.amount, transaction.currency, receiver.currency)
+    if received_amount <= 0:
+      raise InvalidOperationError(
+          f"Transfer amount {transaction.amount} {transaction.currency.value} is too small: "
+          f"it becomes {received_amount} {receiver.currency.value} after conversion."
+      )
+
+    fee = sender.withdrawal_fee(transaction.amount)
+    sender.withdraw(transaction.amount)
+    try:
+      receiver.deposit(received_amount)
+    except Exception:
+      # Roll back the sender so money is never lost between the two accounts.
+      sender.deposit(round(transaction.amount + fee, 2))
+      raise
+    return fee
+
+  def _execute_external_transfer(self, transaction: Transaction) -> float:
+    sender = self._get_account_for(self._sender_id(transaction), "external_transfer")
+    external_account_id = self._receiver_id(transaction)
+    if self._bank.has_account(external_account_id):
+      raise InvalidOperationError(
+          f"Account '{external_account_id}' belongs to this bank; "
+          "use a regular transfer."
+      )
+    self._ensure_sender_currency(transaction, sender)
+
+    external_fee = self._convert(
+        self.EXTERNAL_TRANSFER_FEE, self._converter.base_currency, sender.currency
+    )
+    total = round(transaction.amount + external_fee, 2)
+    withdrawal_fee = sender.withdrawal_fee(total)
+    sender.withdraw(total)
+    return round(external_fee + withdrawal_fee, 2)
+
+  def _get_account_for(self, account_id: str, action: str) -> BankAccount:
+    """Bank rules for the account that starts the operation: lookup, blocked
+    client, night window (logged as suspicious under this action)."""
+    account = self._bank.get_operable_account(account_id, action)
+    self._bank.ensure_operating_hours(
+        action=action,
+        client_id=account.owner.client_id,
+        account_id=account.account_id,
+    )
+    return account
+
+  @staticmethod
+  def _sender_id(transaction: Transaction) -> str:
+    return TransactionProcessor._require_party(transaction.from_account_id, "from_account_id")
+
+  @staticmethod
+  def _receiver_id(transaction: Transaction) -> str:
+    return TransactionProcessor._require_party(transaction.to_account_id, "to_account_id")
+
+  @staticmethod
+  def _require_party(account_id: str | None, field_name: str) -> str:
+    # Transaction already guarantees the parties for its type; this check
+    # narrows "str | None" to "str" for type checkers.
+    if account_id is None:
+      raise InvalidOperationError(f"Transaction has no {field_name}.")
+    return account_id
+
+  @staticmethod
+  def _ensure_sender_currency(transaction: Transaction, sender: BankAccount) -> None:
+    if transaction.currency != sender.currency:
+      raise InvalidOperationError(
+          f"Transaction currency {transaction.currency.value} does not match "
+          f"sender account currency {sender.currency.value}."
+      )
+
+  def _convert(self, amount: float, from_currency: Currency, to_currency: Currency) -> float:
+    if from_currency == to_currency:
+      return amount
+    return self._converter.convert(amount, from_currency, to_currency)

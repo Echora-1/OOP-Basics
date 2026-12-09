@@ -10,8 +10,12 @@ from .accounts import (
   SavingsAccount,
 )
 from .client import Client
-from .enums import ClientStatus, Currency, Status
+from .currency import CurrencyConverter
+from .enums import ClientStatus, Currency, Status, TransactionPriority, TransactionType
 from .exceptions import InvalidOperationError
+from .processor import ProcessingFailure, TransactionProcessor
+from .transaction import Transaction
+from .transaction_queue import TransactionQueue
 from .validators import _coerce_enum, _normalize_non_empty_str, _normalize_pin
 
 AccountT = TypeVar("AccountT", bound=BankAccount)
@@ -46,6 +50,7 @@ class Bank:
       name: str = "Bank",
       *,
       clock: Callable[[], datetime] = datetime.now,
+      converter: CurrencyConverter | None = None,
   ) -> None:
     self.name = _normalize_non_empty_str(name, "name")
     self._clock = clock
@@ -54,10 +59,20 @@ class Bank:
     self._failed_login_attempts: dict[str, int] = {}
     self._client_pins: dict[str, str] = {}
     self._suspicious_events: list[SuspiciousActivity] = []
+    self._processor = TransactionProcessor(
+        self,
+        CurrencyConverter() if converter is None else converter,
+        TransactionQueue(clock=clock),
+        clock=clock,
+    )
 
   @property
   def suspicious_events(self) -> list[SuspiciousActivity]:
     return list(self._suspicious_events)
+
+  @property
+  def processing_failures(self) -> list[ProcessingFailure]:
+    return self._processor.error_log
 
   def _is_night_window(self, current_time: datetime) -> bool:
     return self.NIGHT_START_HOUR <= current_time.hour < self.NIGHT_END_HOUR
@@ -80,7 +95,7 @@ class Bank:
     )
     self._suspicious_events.append(event)
 
-  def _ensure_operating_hours(
+  def ensure_operating_hours(
       self,
       *,
       action: str,
@@ -129,12 +144,15 @@ class Bank:
       raise InvalidOperationError(f"Account '{account_id}' not found.")
     return account
 
+  def has_account(self, account_id: str) -> bool:
+    return account_id in self._accounts
+
   def open_account(self, account: AccountT) -> AccountT:
     if not isinstance(account, BankAccount):
       raise InvalidOperationError(
           f"Invalid account: expected BankAccount, got {type(account).__name__}."
       )
-    self._ensure_operating_hours(
+    self.ensure_operating_hours(
         action="open_account",
         client_id=account.owner.client_id,
         account_id=account.account_id,
@@ -156,7 +174,7 @@ class Bank:
     return account
 
   def close_account(self, account_id: str) -> BankAccount:
-    self._ensure_operating_hours(action="close_account", account_id=account_id)
+    self.ensure_operating_hours(action="close_account", account_id=account_id)
     account = self.get_account(account_id)
     if account.status == Status.CLOSED:
       raise InvalidOperationError(f"Account '{account_id}' is already closed.")
@@ -165,7 +183,7 @@ class Bank:
     return account
 
   def freeze_account(self, account_id: str) -> BankAccount:
-    self._ensure_operating_hours(action="freeze_account", account_id=account_id)
+    self.ensure_operating_hours(action="freeze_account", account_id=account_id)
     account = self.get_account(account_id)
     if account.status == Status.CLOSED:
       raise InvalidOperationError(
@@ -177,7 +195,7 @@ class Bank:
     return account
 
   def unfreeze_account(self, account_id: str) -> BankAccount:
-    self._ensure_operating_hours(action="unfreeze_account", account_id=account_id)
+    self.ensure_operating_hours(action="unfreeze_account", account_id=account_id)
     account = self.get_account(account_id)
     if account.status != Status.FROZEN:
       raise InvalidOperationError(
@@ -186,7 +204,7 @@ class Bank:
     account.status = Status.ACTIVE
     return account
 
-  def _get_operable_account(self, account_id: str, action: str) -> BankAccount:
+  def get_operable_account(self, account_id: str, action: str) -> BankAccount:
     account = self.get_account(account_id)
     client = self.get_client(account.owner.client_id)
     if client.status == ClientStatus.BLOCKED:
@@ -196,23 +214,23 @@ class Bank:
     return account
 
   def deposit(self, account_id: str, amount: float) -> BankAccount:
-    account = self._get_operable_account(account_id, "deposit")
-    self._ensure_operating_hours(
-        action="deposit",
-        client_id=account.owner.client_id,
-        account_id=account_id,
+    account = self.get_account(account_id)
+    self._processor.process(
+        Transaction(
+            TransactionType.DEPOSIT, amount, account.currency,
+            to_account_id=account.account_id, clock=self._clock,
+        )
     )
-    account.deposit(amount)
     return account
 
   def withdraw(self, account_id: str, amount: float) -> BankAccount:
-    account = self._get_operable_account(account_id, "withdraw")
-    self._ensure_operating_hours(
-        action="withdraw",
-        client_id=account.owner.client_id,
-        account_id=account_id,
+    account = self.get_account(account_id)
+    self._processor.process(
+        Transaction(
+            TransactionType.WITHDRAWAL, amount, account.currency,
+            from_account_id=account.account_id, clock=self._clock,
+        )
     )
-    account.withdraw(amount)
     return account
 
   def transfer(
@@ -221,35 +239,48 @@ class Bank:
       to_account_id: str,
       amount: float,
   ) -> tuple[BankAccount, BankAccount]:
-    from_account = self._get_operable_account(from_account_id, "transfer")
-    to_account = self._get_operable_account(to_account_id, "transfer")
-    self._ensure_operating_hours(
-        action="transfer",
-        client_id=from_account.owner.client_id,
-        account_id=from_account_id,
+    from_account = self.get_account(from_account_id)
+    to_account = self.get_account(to_account_id)
+    self._processor.process(
+        Transaction(
+            TransactionType.TRANSFER, amount, from_account.currency,
+            from_account.account_id, to_account.account_id, clock=self._clock,
+        )
     )
-    from_account.ensure_can_operate("transfer")
-    to_account.ensure_can_operate("transfer")
-
-    if from_account.account_id == to_account.account_id:
-      raise InvalidOperationError(
-          f"Cannot transfer to the same account '{from_account.account_id}'."
-      )
-    if from_account.currency != to_account.currency:
-      raise InvalidOperationError(
-          "Cannot transfer between accounts in different currencies "
-          f"({from_account.currency.value} → {to_account.currency.value})."
-      )
-
-    from_account.withdraw(amount)
-    to_account.deposit(amount)
-
     return from_account, to_account
+
+  def external_transfer(
+      self,
+      from_account_id: str,
+      external_account_id: str,
+      amount: float,
+  ) -> Transaction:
+    from_account = self.get_account(from_account_id)
+    return self._processor.process(
+        Transaction(
+            TransactionType.EXTERNAL_TRANSFER, amount, from_account.currency,
+            from_account.account_id, external_account_id, clock=self._clock,
+        )
+    )
+
+  def schedule(
+      self,
+      transaction: Transaction,
+      priority: TransactionPriority | str = TransactionPriority.MEDIUM,
+      scheduled_at: datetime | str | None = None,
+  ) -> Transaction:
+    return self._processor.schedule(transaction, priority, scheduled_at)
+
+  def cancel_scheduled(self, transaction_id: str) -> None:
+    self._processor.cancel(transaction_id)
+
+  def process_scheduled(self) -> list[Transaction]:
+    return self._processor.process_scheduled()
 
   def _get_investment_account(
       self, account_id: str, action: str
   ) -> InvestmentAccount:
-    account = self._get_operable_account(account_id, action)
+    account = self.get_operable_account(account_id, action)
     if not isinstance(account, InvestmentAccount):
       raise InvalidOperationError(
           f"Account '{account_id}' is {type(account).__name__}; "
@@ -261,7 +292,7 @@ class Bank:
       self, account_id: str, asset_type: str, amount: float
   ) -> InvestmentAccount:
     account = self._get_investment_account(account_id, "buy_asset")
-    self._ensure_operating_hours(
+    self.ensure_operating_hours(
         action="buy_asset",
         client_id=account.owner.client_id,
         account_id=account_id,
@@ -273,7 +304,7 @@ class Bank:
       self, account_id: str, asset_type: str, amount: float
   ) -> InvestmentAccount:
     account = self._get_investment_account(account_id, "sell_asset")
-    self._ensure_operating_hours(
+    self.ensure_operating_hours(
         action="sell_asset",
         client_id=account.owner.client_id,
         account_id=account_id,

@@ -238,3 +238,17 @@ def _normalize_pin(pin: str) -> str:
   if not cleaned.isdigit() or not (4 <= len(cleaned) <= 6):
     raise InvalidOperationError("PIN must be a string of 4 to 6 digits.")
   return cleaned
+
+InstanceT = TypeVar("InstanceT")
+
+def _ensure_instance(
+    value: object,
+    expected_cls: type[InstanceT],
+    field_name: str,
+) -> InstanceT:
+  if not isinstance(value, expected_cls):
+    raise InvalidOperationError(
+        f"Invalid {field_name}: expected {expected_cls.__name__}, "
+        f"got {type(value).__name__}."
+    )
+  return value

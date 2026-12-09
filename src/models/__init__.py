@@ -22,7 +22,9 @@ from .exceptions import (
   AccountFrozenError,
   InsufficientFundsError,
   InvalidOperationError,
+  TransientError,
 )
+from .processor import ProcessingFailure, TransactionProcessor
 from .transaction import Transaction
 from .transaction_queue import TransactionQueue
 from .validators import MAX_CLIENT_AGE, MIN_CLIENT_AGE
@@ -45,12 +47,15 @@ __all__ = [
   "InvalidOperationError",
   "InvestmentAccount",
   "PremiumAccount",
+  "ProcessingFailure",
   "SavingsAccount",
   "Status",
   "SuspiciousActivity",
   "Transaction",
   "TransactionPriority",
+  "TransactionProcessor",
   "TransactionQueue",
   "TransactionStatus",
   "TransactionType",
+  "TransientError",
 ]

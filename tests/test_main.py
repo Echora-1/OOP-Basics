@@ -18,13 +18,16 @@ from src.models import (
   InvalidOperationError,
   InvestmentAccount,
   PremiumAccount,
+  ProcessingFailure,
   SavingsAccount,
   Status,
   Transaction,
   TransactionPriority,
+  TransactionProcessor,
   TransactionQueue,
   TransactionStatus,
   TransactionType,
+  TransientError,
 )
 
 _COLORS = {
@@ -679,6 +682,8 @@ def run_tests() -> None:
   run_transaction_tests()
   run_currency_tests()
   run_queue_tests()
+  run_processor_tests()
+  run_ten_transactions_scenario()
 
   print(_colorize("\nAll checks passed!", "green", "bold"))
 
@@ -1214,6 +1219,13 @@ def run_bank_money_tests() -> None:
   _info(f"Premium transfer 100 into overdraft (+fee 1.5): "
         f"sender={anna_premium.balance}, receiver={boris_basic.balance}")
 
+  bank.transfer(anna_basic.account_id, boris_rub.account_id, 10.0)
+  assert _balances(anna_basic, boris_rub) == (70.0, 775.0)
+  bank.transfer(boris_rub.account_id, anna_basic.account_id, 775.0)
+  assert _balances(anna_basic, boris_rub) == (80.0, 0.0)
+  _info("Cross-currency transfer: amount in sender currency, receiver gets it "
+        "converted (10 USD -> 775 RUB and back)")
+
   _section("Bank: failed transfers leave both balances unchanged")
   _assert_unchanged(
       InsufficientFundsError,
@@ -1232,12 +1244,6 @@ def run_bank_money_tests() -> None:
       lambda: bank.transfer(anna_basic.account_id, anna_basic.account_id, 10.0),
       "transfer to the same account",
       anna_basic,
-  )
-  _assert_unchanged(
-      InvalidOperationError,
-      lambda: bank.transfer(anna_basic.account_id, boris_rub.account_id, 10.0),
-      "transfer between different currencies",
-      anna_basic, boris_rub,
   )
   for bad_amount in [0, -5.0, math.inf, "10"]:
     _assert_unchanged(
@@ -1951,6 +1957,395 @@ def run_queue_tests() -> None:
   assert _drain(queue) == [t4, t3, t1]
   assert _drain(queue, DAY_TIME + timedelta(hours=1)) == [t2, t5]
   _info("[OK] Ready by priority now, delayed ones by priority later, cancelled skipped")
+
+
+class _FlakyAccount(BankAccount):
+  """Receiver whose deposit fails with TransientError the first `failures` times."""
+
+  def __init__(self, *args, failures: int = 0, **kwargs) -> None:
+    super().__init__(*args, **kwargs)
+    self.failures_left = failures
+
+  def deposit(self, amount: float) -> None:
+    if self.failures_left > 0:
+      self.failures_left -= 1
+      raise TransientError("Receiver is temporarily unavailable.")
+    super().deposit(amount)
+
+
+def run_processor_tests() -> None:
+  clock = _FakeClock(DAY_TIME)
+  bank = Bank("Processor Bank", clock=clock)
+
+  dana = bank.add_client(_make_client("Dana", "Smirnova", "+79000000021"), "4444")
+  egor = bank.add_client(_make_client("Egor", "Popov", "+79000000022"), "5555")
+
+  usd = bank.open_account(BankAccount(owner=dana, balance=1000.0))
+  premium = bank.open_account(
+      PremiumAccount(owner=dana, balance=100.0, overdraft_limit=0.0, fixed_fee=1.5)
+  )
+  rub = bank.open_account(BankAccount(owner=egor, balance=0.0, currency=Currency.RUB))
+  kzt = bank.open_account(BankAccount(owner=egor, balance=100.0, currency=Currency.KZT))
+
+  _section("Processor: failed Bank operations are logged")
+  _assert_unchanged(
+      InsufficientFundsError,
+      lambda: bank.withdraw(usd.account_id, 5000.0),
+      "bank withdraw more than balance",
+      usd,
+  )
+  failure = bank.processing_failures[-1]
+  assert isinstance(failure, ProcessingFailure)
+  assert failure.error_type == "InsufficientFundsError"
+  assert failure.attempt == 1 and failure.will_retry is False
+  assert failure.timestamp == DAY_TIME and len(failure.transaction_id) == 32
+  bank.processing_failures.clear()
+  assert len(bank.processing_failures) == 1, "processing_failures must return a copy"
+  _info(f"[OK] Logged: {failure.error_type}: {failure.message}")
+
+  _section("Processor: cross-currency deposit via queue")
+  deposit = bank.schedule(
+      Transaction("deposit", 10, "USD", to_account_id=rub.account_id, clock=clock)
+  )
+  assert bank.process_scheduled() == [deposit]
+  assert deposit.status == TransactionStatus.COMPLETED and deposit.fee == 0.0
+  assert rub.balance == 775.0, rub.balance
+  _info(f"[OK] {deposit} -> RUB balance {rub.balance}")
+
+  _section("Processor: transfer is atomic")
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.transfer(kzt.account_id, usd.account_id, 1.0),
+      "transfer 1 KZT -> USD rounds to 0.0 after conversion",
+      kzt, usd,
+  )
+  flaky = bank.open_account(_FlakyAccount(owner=egor, balance=0.0, failures=1))
+  _assert_unchanged(
+      TransientError,
+      lambda: bank.transfer(usd.account_id, flaky.account_id, 10.0),
+      "transfer when receiver deposit fails",
+      usd, flaky,
+  )
+  flaky.failures_left = 1
+  _assert_unchanged(
+      TransientError,
+      lambda: bank.transfer(premium.account_id, flaky.account_id, 10.0),
+      "premium transfer when receiver deposit fails (fee is rolled back too)",
+      premium, flaky,
+  )
+  assert bank.processing_failures[-1].will_retry is False, (
+      "direct Bank calls are never retried"
+  )
+  _info("[OK] Sender is rolled back when the receiver side fails")
+
+  _section("Processor: sender currency must match transaction currency")
+  mismatched = bank.schedule(
+      Transaction("withdrawal", 10, "RUB", from_account_id=usd.account_id, clock=clock)
+  )
+  balance_before = usd.balance
+  assert bank.process_scheduled() == [mismatched]
+  assert mismatched.status == TransactionStatus.REJECTED
+  assert "does not match" in mismatched.failure_reason
+  assert usd.balance == balance_before
+  _info(f"[OK] {mismatched}")
+
+  _section("Processor: withdrawal fee is recorded in the transaction")
+  premium_withdrawal = bank.schedule(
+      Transaction("withdrawal", 10, "USD", from_account_id=premium.account_id, clock=clock)
+  )
+  bank.process_scheduled()
+  assert premium_withdrawal.fee == 1.5 and premium.balance == 88.5, premium.balance
+  _info(f"[OK] {premium_withdrawal}")
+
+  _section("Processor: external transfers")
+  external = bank.external_transfer(usd.account_id, "EXT-DE-001", 100.0)
+  assert external.status == TransactionStatus.COMPLETED
+  assert external.fee == 5.0 and usd.balance == balance_before - 105.0, usd.balance
+  _info(f"[OK] {external}")
+
+  premium_external = bank.external_transfer(premium.account_id, "EXT-DE-001", 10.0)
+  assert premium_external.fee == 6.5, "external fee 5.0 + premium fixed fee 1.5"
+  assert premium.balance == 72.0, premium.balance
+  _info(f"[OK] {premium_external}")
+
+  rub_external = bank.external_transfer(rub.account_id, "EXT-KZ-002", 100.0)
+  assert rub_external.fee == 387.5, "5 USD external fee converted to RUB"
+  assert rub.balance == 287.5, rub.balance
+  _info(f"[OK] {rub_external}")
+
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: bank.external_transfer(usd.account_id, rub.account_id, 10.0),
+      "external transfer to an account of this bank",
+      usd, rub,
+  )
+  _assert_unchanged(
+      InsufficientFundsError,
+      lambda: bank.external_transfer(premium.account_id, "EXT-DE-001", 70.0),
+      "external transfer where amount fits but amount + fees does not",
+      premium,
+  )
+
+  _section("Processor: only PENDING transactions are processed")
+  processor = TransactionProcessor(
+      bank, CurrencyConverter(), TransactionQueue(clock=clock), clock=clock
+  )
+  done = Transaction("deposit", 10, "USD", to_account_id=usd.account_id, clock=clock)
+  done.cancel()
+  _assert_unchanged(
+      InvalidOperationError,
+      lambda: processor.process(done),
+      "process CANCELLED transaction",
+      usd,
+  )
+  _assert_raises(InvalidOperationError, lambda: processor.process("tx"), "process non-transaction")
+
+  _section("Processor: queue order, delays and failure isolation")
+  start = clock.current
+  low = bank.schedule(
+      Transaction("deposit", 1, "USD", to_account_id=usd.account_id, clock=clock), "LOW"
+  )
+  bad = bank.schedule(
+      Transaction("withdrawal", 10**6, "USD", from_account_id=usd.account_id, clock=clock),
+      "HIGH",
+  )
+  high = bank.schedule(
+      Transaction("deposit", 2, "USD", to_account_id=usd.account_id, clock=clock), "HIGH"
+  )
+  delayed = bank.schedule(
+      Transaction("deposit", 3, "USD", to_account_id=usd.account_id, clock=clock),
+      "HIGH",
+      start + timedelta(hours=1),
+  )
+  cancelled = bank.schedule(
+      Transaction("deposit", 4, "USD", to_account_id=usd.account_id, clock=clock)
+  )
+  bank.cancel_scheduled(cancelled.transaction_id)
+
+  assert bank.process_scheduled() == [bad, high, low]
+  assert [tx.status for tx in (bad, high, low)] == [
+      TransactionStatus.REJECTED, TransactionStatus.COMPLETED, TransactionStatus.COMPLETED,
+  ]
+  assert delayed.status == TransactionStatus.PENDING
+  assert cancelled.status == TransactionStatus.CANCELLED
+  _info("[OK] HIGH before LOW, a failing transaction does not stop the rest")
+
+  clock.current = start + timedelta(hours=1)
+  assert bank.process_scheduled() == [delayed]
+  assert bank.process_scheduled() == []
+  _info("[OK] Delayed transaction runs at its time; cancelled one never runs")
+
+  _section("Processor: retries on TransientError")
+  start = clock.current
+  flaky.failures_left = 2
+  retried = bank.schedule(
+      Transaction(
+          "transfer", 10, "USD", usd.account_id, flaky.account_id, clock=clock
+      ),
+      "HIGH",
+  )
+  usd_before = usd.balance
+  failures_before = len(bank.processing_failures)
+
+  assert bank.process_scheduled() == [], "first failure is retried, not finished"
+  assert retried.status == TransactionStatus.PENDING
+  assert _balances(usd, flaky) == (usd_before, 0.0), "failed attempt must not move money"
+
+  # Retry #1 is due in 1 minute; a LOW deposit becomes ready at the same moment.
+  waiting_low = bank.schedule(
+      Transaction("deposit", 1, "USD", to_account_id=rub.account_id, clock=clock),
+      "LOW",
+      start + timedelta(minutes=1),
+  )
+  clock.current = start + timedelta(seconds=59)
+  assert bank.process_scheduled() == []
+  clock.current = start + timedelta(minutes=1)
+  assert bank.process_scheduled() == [waiting_low], "retry #1 fails again"
+  clock.current = start + timedelta(minutes=2)
+  assert bank.process_scheduled() == [], "retry #2 is due 2 minutes after retry #1"
+  clock.current = start + timedelta(minutes=3)
+  assert bank.process_scheduled() == [retried]
+  assert retried.status == TransactionStatus.COMPLETED
+  assert _balances(usd, flaky) == (usd_before - 10.0, 10.0), "money moved exactly once"
+
+  attempts = bank.processing_failures[failures_before:]
+  assert [(f.attempt, f.will_retry) for f in attempts] == [(1, True), (2, True)]
+  _info(f"[OK] {retried} after {len(attempts)} transient failures (backoff 1, 2 min)")
+
+  _section("Processor: retry keeps the priority")
+  start = clock.current
+  flaky.failures_left = 1
+  retried_high = bank.schedule(
+      Transaction("transfer", 1, "USD", usd.account_id, flaky.account_id, clock=clock),
+      "HIGH",
+  )
+  assert bank.process_scheduled() == []
+  same_time_low = bank.schedule(
+      Transaction("deposit", 1, "USD", to_account_id=usd.account_id, clock=clock),
+      "LOW",
+      start + timedelta(minutes=1),
+  )
+  clock.current = start + timedelta(minutes=1)
+  assert bank.process_scheduled() == [retried_high, same_time_low]
+  _info("[OK] Retried HIGH transaction still goes before LOW")
+
+  _section("Processor: retries are limited")
+  start = clock.current
+  flaky.failures_left = 10
+  doomed = bank.schedule(
+      Transaction("transfer", 5, "USD", usd.account_id, flaky.account_id, clock=clock)
+  )
+  usd_before, flaky_before = usd.balance, flaky.balance
+  failures_before = len(bank.processing_failures)
+  finished = []
+  for minutes in range(0, 10):
+    clock.current = start + timedelta(minutes=minutes)
+    finished += bank.process_scheduled()
+  assert finished == [doomed] and doomed.status == TransactionStatus.REJECTED
+  assert doomed.failure_reason == "Receiver is temporarily unavailable."
+  assert _balances(usd, flaky) == (usd_before, flaky_before)
+  attempts = bank.processing_failures[failures_before:]
+  assert [(f.attempt, f.will_retry) for f in attempts] == [
+      (1, True), (2, True), (TransactionProcessor.MAX_ATTEMPTS, False),
+  ]
+  _info(f"[OK] {doomed} after {TransactionProcessor.MAX_ATTEMPTS} attempts")
+
+  _section("Processor: non-transient errors are not retried")
+  failures_before = len(bank.processing_failures)
+  frozen_target = bank.schedule(
+      Transaction("deposit", 1, "USD", to_account_id=premium.account_id, clock=clock)
+  )
+  bank.freeze_account(premium.account_id)
+  assert bank.process_scheduled() == [frozen_target]
+  assert frozen_target.status == TransactionStatus.REJECTED
+  assert [f.will_retry for f in bank.processing_failures[failures_before:]] == [False]
+  bank.unfreeze_account(premium.account_id)
+  _info(f"[OK] {frozen_target}")
+
+  _section("Processor: queued transactions are rejected at night")
+  clock.current = datetime(2026, 6, 16, 3, 0)
+  events_before = len(bank.suspicious_events)
+  night_deposit = bank.schedule(
+      Transaction("deposit", 1, "USD", to_account_id=usd.account_id, clock=clock)
+  )
+  assert bank.process_scheduled() == [night_deposit]
+  assert night_deposit.status == TransactionStatus.REJECTED
+  assert [e.action for e in bank.suspicious_events[events_before:]] == ["deposit"]
+  clock.current = DAY_TIME
+  _info(f"[OK] {night_deposit}")
+
+
+def run_ten_transactions_scenario() -> None:
+  # Assignment scenario: create 10 transactions, put them into the queue, execute.
+  clock = _FakeClock(DAY_TIME)
+  bank = Bank("Scenario Bank", clock=clock)
+
+  ivan = bank.add_client(_make_client("Ivan", "Petrov", "+79000000031"), "6666")
+  maria = bank.add_client(_make_client("Maria", "Ivanova", "+79000000032"), "7777")
+
+  ivan_usd = bank.open_account(BankAccount(owner=ivan, balance=1000.0))
+  ivan_premium = bank.open_account(
+      PremiumAccount(owner=ivan, balance=50.0, overdraft_limit=200.0, fixed_fee=1.5)
+  )
+  maria_rub = bank.open_account(BankAccount(owner=maria, currency=Currency.RUB))
+  maria_eur = bank.open_account(
+      BankAccount(owner=maria, balance=100.0, currency=Currency.EUR)
+  )
+  maria_frozen = bank.open_account(BankAccount(owner=maria, balance=100.0))
+  bank.freeze_account(maria_frozen.account_id)
+  maria_flaky = bank.open_account(_FlakyAccount(owner=maria, failures=1))
+
+  def tx(*args, **kwargs) -> Transaction:
+    return Transaction(*args, clock=clock, **kwargs)
+
+  # (transaction, priority, scheduled_at, what it demonstrates)
+  plan = [
+      (tx("deposit", 200, "USD", to_account_id=ivan_usd.account_id),
+       "MEDIUM", None, "deposit"),
+      (tx("withdrawal", 100, "USD", from_account_id=ivan_usd.account_id),
+       "LOW", None, "withdrawal"),
+      (tx("transfer", 100, "USD", ivan_usd.account_id, maria_rub.account_id),
+       "HIGH", None, "conversion USD -> RUB"),
+      (tx("transfer", 200, "USD", ivan_premium.account_id, ivan_usd.account_id),
+       "HIGH", None, "premium goes negative (overdraft) + fixed fee"),
+      (tx("transfer", 500, "EUR", maria_eur.account_id, ivan_usd.account_id),
+       "LOW", None, "regular account cannot go negative"),
+      (tx("transfer", 10, "USD", ivan_usd.account_id, maria_frozen.account_id),
+       "MEDIUM", None, "frozen account"),
+      (tx("external_transfer", 50, "USD", ivan_usd.account_id, "EXT-DE-001"),
+       "MEDIUM", None, "external transfer fee"),
+      (tx("transfer", 30, "USD", ivan_usd.account_id, maria_flaky.account_id),
+       "HIGH", None, "retry after TransientError"),
+      (tx("deposit", 50, "EUR", to_account_id=maria_eur.account_id),
+       "MEDIUM", DAY_TIME + timedelta(hours=1), "delayed operation"),
+      (tx("withdrawal", 10, "USD", from_account_id=ivan_usd.account_id),
+       "LOW", None, "cancellation"),
+  ]
+  assert len(plan) == 10
+  t = [transaction for transaction, _, _, _ in plan]
+  number_of = {transaction.transaction_id: n for n, transaction in enumerate(t, 1)}
+
+  _section("Scenario: 10 transactions are queued")
+  for number, (transaction, priority, scheduled_at, purpose) in enumerate(plan, 1):
+    bank.schedule(transaction, priority, scheduled_at)
+    when = scheduled_at.strftime("%H:%M") if scheduled_at else "now"
+    _info(f"#{number:<2} {priority:<6} {when:<5} {purpose}")
+  bank.cancel_scheduled(t[9].transaction_id)
+
+  _section("Scenario: queue is processed minute by minute from 12:00 to 13:00")
+  finished_at: list[tuple[int, Transaction]] = []
+  for minute in range(61):
+    clock.current = DAY_TIME + timedelta(minutes=minute)
+    finished_at += [(minute, done) for done in bank.process_scheduled()]
+
+  for minute, done in finished_at:
+    _info(f"{(DAY_TIME + timedelta(minutes=minute)):%H:%M}  #{number_of[done.transaction_id]:<2} {done}")
+
+  # HIGH -> MEDIUM -> LOW, FIFO inside a priority; #8 is retried, #9 waits, #10 is cancelled.
+  order = [(minute, number_of[done.transaction_id]) for minute, done in finished_at]
+  assert order == [
+      (0, 3), (0, 4), (0, 1), (0, 6), (0, 7), (0, 2), (0, 5),
+      (1, 8),
+      (60, 9),
+  ], order
+
+  completed, rejected, cancelled = (
+      TransactionStatus.COMPLETED, TransactionStatus.REJECTED, TransactionStatus.CANCELLED
+  )
+  assert [transaction.status for transaction in t] == [
+      completed, completed, completed, completed, rejected,
+      rejected, completed, completed, completed, cancelled,
+  ]
+  assert [transaction.fee for transaction in t] == [
+      0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0,
+  ]
+  assert "Insufficient funds" in t[4].failure_reason
+  assert "frozen" in t[5].failure_reason
+  _info("[OK] Order, statuses, fees and failure reasons match the plan")
+
+  assert _balances(
+      ivan_usd, ivan_premium, maria_rub, maria_eur, maria_frozen, maria_flaky
+  ) == (
+      1000.0 + 200 - 100 - 100 + 200 - (50 + 5) - 30,  # 1115.0
+      50.0 - 200 - 1.5,                                # -151.5, premium overdraft
+      100 * 77.5,                                      # 7750.0 RUB
+      100.0 + 50,                                      # failed transfer did not touch it
+      100.0,                                           # frozen, untouched
+      30.0,                                            # received after the retry
+  )
+  _info(f"[OK] Balances: ivan_usd={ivan_usd.balance}, premium={ivan_premium.balance}, "
+        f"maria_rub={maria_rub.balance}, maria_eur={maria_eur.balance}")
+
+  failures = bank.processing_failures
+  assert [
+      (number_of[f.transaction_id], f.error_type, f.attempt, f.will_retry)
+      for f in failures
+  ] == [
+      (8, "TransientError", 1, True),
+      (6, "AccountFrozenError", 1, False),
+      (5, "InsufficientFundsError", 1, False),
+  ], failures
+  _info(f"[OK] Error log: {len(failures)} entries (1 retried, 2 final)")
 
 
 if __name__ == "__main__":
