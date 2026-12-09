@@ -31,12 +31,12 @@ class TransactionProcessor:
   EXTERNAL_TRANSFER_FEE = 5.0
 
   def __init__(
-      self,
-      bank: "Bank",
-      converter: CurrencyConverter,
-      queue: TransactionQueue,
-      *,
-      clock: Callable[[], datetime] = datetime.now,
+    self,
+    bank: "Bank",
+    converter: CurrencyConverter,
+    queue: TransactionQueue,
+    *,
+    clock: Callable[[], datetime] = datetime.now,
   ) -> None:
     # bank is not validated with isinstance: Bank creates the processor itself,
     # and importing Bank at runtime would create a circular import.
@@ -48,10 +48,10 @@ class TransactionProcessor:
     self._attempts: dict[str, int] = {}
     self._priorities: dict[str, TransactionPriority] = {}
     self._handlers: dict[TransactionType, Callable[[Transaction], float]] = {
-        TransactionType.DEPOSIT: self._execute_deposit,
-        TransactionType.WITHDRAWAL: self._execute_withdrawal,
-        TransactionType.TRANSFER: self._execute_transfer,
-        TransactionType.EXTERNAL_TRANSFER: self._execute_external_transfer,
+      TransactionType.DEPOSIT: self._execute_deposit,
+      TransactionType.WITHDRAWAL: self._execute_withdrawal,
+      TransactionType.TRANSFER: self._execute_transfer,
+      TransactionType.EXTERNAL_TRANSFER: self._execute_external_transfer,
     }
 
   @property
@@ -69,10 +69,10 @@ class TransactionProcessor:
     return transaction
 
   def schedule(
-      self,
-      transaction: Transaction,
-      priority: TransactionPriority | str = TransactionPriority.MEDIUM,
-      scheduled_at: datetime | str | None = None,
+    self,
+    transaction: Transaction,
+    priority: TransactionPriority | str = TransactionPriority.MEDIUM,
+    scheduled_at: datetime | str | None = None,
   ) -> Transaction:
     normalized_priority = _coerce_enum(priority, TransactionPriority, "priority")
     self._queue.add(transaction, normalized_priority, scheduled_at)
@@ -115,8 +115,8 @@ class TransactionProcessor:
     _ensure_instance(transaction, Transaction, "transaction")
     if transaction.status != TransactionStatus.PENDING:
       raise InvalidOperationError(
-          f"Cannot process transaction '{transaction.transaction_id[:8]}' with status "
-          f"{transaction.status.value}; only PENDING transactions can be processed."
+        f"Cannot process transaction '{transaction.transaction_id[:8]}' with status "
+        f"{transaction.status.value}; only PENDING transactions can be processed."
       )
 
   def _execute(self, transaction: Transaction) -> float:
@@ -132,29 +132,29 @@ class TransactionProcessor:
     self._forget(transaction.transaction_id)
 
   def _retry_later(
-      self, transaction: Transaction, exc: Exception, attempt: int, now: datetime
+    self, transaction: Transaction, exc: Exception, attempt: int, now: datetime
   ) -> None:
     transaction_id = transaction.transaction_id
     self._log_failure(transaction, exc, attempt, will_retry=True)
     self._attempts[transaction_id] = attempt
     self._queue.add(
-        transaction,
-        self._priorities.get(transaction_id, TransactionPriority.MEDIUM),
-        now + self.RETRY_BASE_DELAY * 2 ** (attempt - 1),
+      transaction,
+      self._priorities.get(transaction_id, TransactionPriority.MEDIUM),
+      now + self.RETRY_BASE_DELAY * 2 ** (attempt - 1),
     )
 
   def _log_failure(
-      self, transaction: Transaction, exc: Exception, attempt: int, *, will_retry: bool
+    self, transaction: Transaction, exc: Exception, attempt: int, *, will_retry: bool
   ) -> None:
     self._error_log.append(
-        ProcessingFailure(
-            transaction_id=transaction.transaction_id,
-            timestamp=self._clock(),
-            attempt=attempt,
-            error_type=type(exc).__name__,
-            message=str(exc),
-            will_retry=will_retry,
-        )
+      ProcessingFailure(
+        transaction_id=transaction.transaction_id,
+        timestamp=self._clock(),
+        attempt=attempt,
+        error_type=type(exc).__name__,
+        message=str(exc),
+        will_retry=will_retry,
+      )
     )
 
   def _forget(self, transaction_id: str) -> None:
@@ -183,8 +183,8 @@ class TransactionProcessor:
     received_amount = self._convert(transaction.amount, transaction.currency, receiver.currency)
     if received_amount <= 0:
       raise InvalidOperationError(
-          f"Transfer amount {transaction.amount} {transaction.currency.value} is too small: "
-          f"it becomes {received_amount} {receiver.currency.value} after conversion."
+        f"Transfer amount {transaction.amount} {transaction.currency.value} is too small: "
+        f"it becomes {received_amount} {receiver.currency.value} after conversion."
       )
 
     fee = sender.withdrawal_fee(transaction.amount)
@@ -202,13 +202,12 @@ class TransactionProcessor:
     external_account_id = self._receiver_id(transaction)
     if self._bank.has_account(external_account_id):
       raise InvalidOperationError(
-          f"Account '{external_account_id}' belongs to this bank; "
-          "use a regular transfer."
+        f"Account '{external_account_id}' belongs to this bank; use a regular transfer."
       )
     self._ensure_sender_currency(transaction, sender)
 
     external_fee = self._convert(
-        self.EXTERNAL_TRANSFER_FEE, self._converter.base_currency, sender.currency
+      self.EXTERNAL_TRANSFER_FEE, self._converter.base_currency, sender.currency
     )
     total = round(transaction.amount + external_fee, 2)
     withdrawal_fee = sender.withdrawal_fee(total)
@@ -220,9 +219,9 @@ class TransactionProcessor:
     client, night window (logged as suspicious under this action)."""
     account = self._bank.get_operable_account(account_id, action)
     self._bank.ensure_operating_hours(
-        action=action,
-        client_id=account.owner.client_id,
-        account_id=account.account_id,
+      action=action,
+      client_id=account.owner.client_id,
+      account_id=account.account_id,
     )
     return account
 
@@ -246,8 +245,8 @@ class TransactionProcessor:
   def _ensure_sender_currency(transaction: Transaction, sender: BankAccount) -> None:
     if transaction.currency != sender.currency:
       raise InvalidOperationError(
-          f"Transaction currency {transaction.currency.value} does not match "
-          f"sender account currency {sender.currency.value}."
+        f"Transaction currency {transaction.currency.value} does not match "
+        f"sender account currency {sender.currency.value}."
       )
 
   def _convert(self, amount: float, from_currency: Currency, to_currency: Currency) -> float:
