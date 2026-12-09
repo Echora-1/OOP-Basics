@@ -21,6 +21,8 @@ from src.models import (
   SavingsAccount,
   Status,
   Transaction,
+  TransactionPriority,
+  TransactionQueue,
   TransactionStatus,
   TransactionType,
 )
@@ -676,6 +678,7 @@ def run_tests() -> None:
   run_bank_money_tests()
   run_transaction_tests()
   run_currency_tests()
+  run_queue_tests()
 
   print(_colorize("\nAll checks passed!", "green", "bold"))
 
@@ -1718,6 +1721,236 @@ def run_currency_tests() -> None:
       "set CurrencyConverter.base_currency",
   )
   _info("[OK] Input dict and rates property are copies; base_currency is read-only")
+
+
+def _queued_tx(clock: _FakeClock, amount: float = 10) -> Transaction:
+  return Transaction("deposit", amount, "USD", to_account_id="acc-1", clock=clock)
+
+
+def _drain(queue: TransactionQueue, now: datetime | None = None) -> list[Transaction]:
+  ready = []
+  while (tx := queue.pop_ready(now)) is not None:
+    ready.append(tx)
+  return ready
+
+
+def run_queue_tests() -> None:
+  clock = _FakeClock(DAY_TIME)
+
+  _section("TransactionQueue: empty queue")
+  queue = TransactionQueue(clock=clock)
+  assert queue.pop_ready() is None
+  assert queue.pop_ready(DAY_TIME + timedelta(days=365)) is None
+  _info("[OK] pop_ready on empty queue returns None")
+
+  _section("TransactionQueue: higher priority goes first")
+  queue = TransactionQueue(clock=clock)
+  low, medium, high = _queued_tx(clock, 1), _queued_tx(clock, 2), _queued_tx(clock, 3)
+  queue.add(low, TransactionPriority.LOW)
+  queue.add(medium)
+  queue.add(high, "high")
+  assert _drain(queue) == [high, medium, low]
+  _info("[OK] HIGH -> MEDIUM (default) -> LOW; priority accepts str")
+
+  _section("TransactionQueue: FIFO within the same priority and time")
+  queue = TransactionQueue(clock=clock)
+  same = [_queued_tx(clock, amount) for amount in (1, 2, 3, 4)]
+  for tx in same:
+    queue.add(tx, "MEDIUM", DAY_TIME)
+  assert _drain(queue) == same
+  _info("[OK] Equal (priority, scheduled_at) keep insertion order")
+
+  _section("TransactionQueue: earlier scheduled_at goes first within a priority")
+  queue = TransactionQueue(clock=clock)
+  later = _queued_tx(clock, 1)
+  earlier = _queued_tx(clock, 2)
+  queue.add(later, "LOW", DAY_TIME - timedelta(minutes=1))
+  queue.add(earlier, "LOW", DAY_TIME - timedelta(hours=1))
+  assert _drain(queue) == [earlier, later]
+  _info("[OK] Within one priority the earliest scheduled transaction is popped first")
+
+  _section("TransactionQueue: delayed transactions")
+  queue = TransactionQueue(clock=clock)
+  delayed_high = _queued_tx(clock, 1)
+  ready_low = _queued_tx(clock, 2)
+  run_at = DAY_TIME + timedelta(hours=2)
+  queue.add(delayed_high, "HIGH", run_at)
+  queue.add(ready_low, "LOW")
+  assert queue.pop_ready() is ready_low, "ready LOW must not wait for delayed HIGH"
+  assert queue.pop_ready() is None
+  assert queue.pop_ready(run_at - timedelta(seconds=1)) is None
+  _info("[OK] Delayed HIGH does not block ready LOW and waits for its time")
+
+  assert queue.pop_ready(run_at) is delayed_high, "scheduled_at == now is ready"
+  assert queue.pop_ready(run_at) is None
+  _info("[OK] Transaction is ready exactly at scheduled_at")
+
+  queue = TransactionQueue(clock=clock)
+  delayed = _queued_tx(clock)
+  queue.add(delayed, "MEDIUM", "2026-06-15T14:00")
+  assert queue.pop_ready() is None
+  clock.current = datetime(2026, 6, 15, 14, 0)
+  assert queue.pop_ready() is delayed, "pop_ready() without now must use the clock"
+  assert queue.pop_ready("2027-01-01T00:00") is None
+  clock.current = DAY_TIME
+  _info("[OK] scheduled_at/now accept ISO strings; default now comes from clock")
+
+  past = _queued_tx(clock)
+  queue.add(past, "LOW", DAY_TIME - timedelta(days=1))
+  assert queue.pop_ready() is past
+  _info("[OK] Transaction scheduled in the past is ready immediately")
+
+  _section("TransactionQueue: popped transactions are untouched")
+  assert all(
+      tx.status == TransactionStatus.PENDING
+      for tx in (low, medium, high, delayed_high, ready_low, delayed, past)
+  ), "queue must not change the status of popped transactions"
+  _info("[OK] Popped transactions stay PENDING for the processor")
+
+  _section("TransactionQueue: cancel")
+  queue = TransactionQueue(clock=clock)
+  cancelled = _queued_tx(clock, 1)
+  survivor = _queued_tx(clock, 2)
+  queue.add(cancelled, "HIGH")
+  queue.add(survivor, "LOW")
+  queue.cancel(f"  {cancelled.transaction_id} ")
+  assert cancelled.status == TransactionStatus.CANCELLED
+  assert cancelled.processed_at == DAY_TIME
+  assert _drain(queue) == [survivor], "cancelled entry must be skipped, not block the queue"
+  _info("[OK] cancel() marks CANCELLED; pop_ready skips it and returns the next one")
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: queue.cancel(cancelled.transaction_id),
+      "cancel the same transaction twice",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: queue.cancel(survivor.transaction_id),
+      "cancel already popped transaction",
+  )
+  for bad_id in ["unknown-id", "", "   ", None, 42]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_id: queue.cancel(v),
+        f"cancel transaction_id={bad_id!r}",
+    )
+
+  queue = TransactionQueue(clock=clock)
+  delayed_cancel = _queued_tx(clock)
+  queue.add(delayed_cancel, "MEDIUM", DAY_TIME + timedelta(days=1))
+  queue.cancel(delayed_cancel.transaction_id)
+  assert queue.pop_ready(DAY_TIME + timedelta(days=2)) is None
+  _info("[OK] Cancelled delayed transaction never becomes ready")
+
+  _section("TransactionQueue: transaction finished outside the queue")
+  queue = TransactionQueue(clock=clock)
+  external = _queued_tx(clock, 1)
+  next_tx = _queued_tx(clock, 2)
+  queue.add(external, "HIGH")
+  queue.add(next_tx, "HIGH")
+  external.cancel()
+  assert queue.pop_ready() is next_tx
+  _info("[OK] Directly cancelled transaction is skipped")
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: queue.cancel(external.transaction_id),
+      "cancel transaction already dropped from the queue",
+  )
+
+  completed_outside = _queued_tx(clock)
+  queue.add(completed_outside, "LOW")
+  completed_outside.complete()
+  _assert_raises(
+      InvalidOperationError,
+      lambda: queue.cancel(completed_outside.transaction_id),
+      "cancel transaction completed outside the queue",
+  )
+  assert completed_outside.status == TransactionStatus.COMPLETED
+  _assert_raises(
+      InvalidOperationError,
+      lambda: queue.cancel(completed_outside.transaction_id),
+      "stale index entry is removed after failed cancel",
+  )
+  assert queue.pop_ready() is None
+  _info("[OK] Finished transactions do not leak out of the queue")
+
+  _section("TransactionQueue: add validation")
+  queue = TransactionQueue(clock=clock)
+  duplicate = _queued_tx(clock)
+  queue.add(duplicate)
+  _assert_raises(
+      InvalidOperationError,
+      lambda: queue.add(duplicate, "HIGH"),
+      "add the same transaction twice",
+  )
+  assert _drain(queue) == [duplicate], "duplicate must not be queued twice"
+
+  for final_action in ("complete", "fail", "cancel"):
+    final_tx = _queued_tx(clock)
+    if final_action == "fail":
+      final_tx.fail("rejected")
+    else:
+      getattr(final_tx, final_action)()
+    _assert_raises(
+        InvalidOperationError,
+        lambda tx=final_tx: queue.add(tx),
+        f"add {final_tx.status.value} transaction",
+    )
+
+  for bad_tx in [None, "tx-1", 42]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_tx: queue.add(v),
+        f"add transaction={bad_tx!r}",
+    )
+
+  for bad_priority in ["URGENT", "", 2, None]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_priority: queue.add(_queued_tx(clock), v),
+        f"add priority={bad_priority!r}",
+    )
+
+  for bad_time in [
+      "not a date",
+      "",
+      "2026-06-15T12:00+03:00",
+      datetime(2026, 6, 15, 12, 0).astimezone(),
+      date(2026, 6, 15),
+      1718452800,
+  ]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_time: queue.add(_queued_tx(clock), "LOW", v),
+        f"add scheduled_at={bad_time!r}",
+    )
+  assert queue.pop_ready(DAY_TIME + timedelta(days=365)) is None, (
+      "rejected add() calls must not leave anything in the queue"
+  )
+
+  for bad_now in ["yesterday", "2026-06-15T12:00Z", date(2026, 6, 15)]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda v=bad_now: queue.pop_ready(v),
+        f"pop_ready now={bad_now!r}",
+    )
+
+  _section("TransactionQueue: mixed scenario")
+  queue = TransactionQueue(clock=clock)
+  t1, t2, t3, t4, t5, t6 = (_queued_tx(clock, amount) for amount in range(1, 7))
+  queue.add(t1, "LOW")
+  queue.add(t2, "HIGH", DAY_TIME + timedelta(hours=1))
+  queue.add(t3, "MEDIUM")
+  queue.add(t4, "HIGH")
+  queue.add(t5, "LOW", DAY_TIME + timedelta(hours=1))
+  queue.add(t6, "MEDIUM")
+  queue.cancel(t6.transaction_id)
+
+  assert _drain(queue) == [t4, t3, t1]
+  assert _drain(queue, DAY_TIME + timedelta(hours=1)) == [t2, t5]
+  _info("[OK] Ready by priority now, delayed ones by priority later, cancelled skipped")
 
 
 if __name__ == "__main__":

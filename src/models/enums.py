@@ -1,5 +1,4 @@
-from enum import Enum
-
+from enum import Enum, IntEnum
 
 class Status(Enum):
     ACTIVE = "ACTIVE"
@@ -32,3 +31,9 @@ class TransactionStatus(Enum):
     COMPLETED = "COMPLETED"
     REJECTED = "REJECTED"
     CANCELLED = "CANCELLED"
+
+
+class TransactionPriority(IntEnum):
+    LOW = 1
+    MEDIUM = 2
+    HIGH = 3

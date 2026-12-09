@@ -13,6 +13,7 @@ from .enums import (
   ClientStatus,
   Currency,
   Status,
+  TransactionPriority,
   TransactionStatus,
   TransactionType,
 )
@@ -23,6 +24,7 @@ from .exceptions import (
   InvalidOperationError,
 )
 from .transaction import Transaction
+from .transaction_queue import TransactionQueue
 from .validators import MAX_CLIENT_AGE, MIN_CLIENT_AGE
 
 __all__ = [
@@ -47,6 +49,8 @@ __all__ = [
   "Status",
   "SuspiciousActivity",
   "Transaction",
+  "TransactionPriority",
+  "TransactionQueue",
   "TransactionStatus",
   "TransactionType",
 ]

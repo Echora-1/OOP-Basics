@@ -201,6 +201,33 @@ def _normalize_birth_date(
 
   return birth_date
 
+def _normalize_datetime(value: object, field_name: str) -> datetime:
+  # The project works with naive local time: clocks default to datetime.now()
+  # and the bank's night window is checked by the local hour. Aware values are
+  # rejected because comparing them with naive ones raises TypeError.
+  if isinstance(value, datetime):
+    norm_date = value
+  elif isinstance(value, str):
+    try:
+      norm_date = datetime.fromisoformat(value.strip())
+    except ValueError as exc:
+      raise InvalidOperationError(
+          f"Invalid {field_name}: expected ISO 8601 datetime, got '{value}'."
+      ) from exc
+  else:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: expected datetime or ISO datetime string, "
+        f"got {type(value).__name__}."
+    )
+
+  if norm_date.tzinfo is not None:
+    raise InvalidOperationError(
+        f"Invalid {field_name}: expected naive local time without timezone, "
+        f"got {norm_date.isoformat()}."
+    )
+
+  return norm_date
+
 
 def _normalize_pin(pin: str) -> str:
   if not isinstance(pin, str) or isinstance(pin, bool):
