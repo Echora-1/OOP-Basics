@@ -3,6 +3,7 @@ import operator
 import os
 import sys
 from datetime import date, datetime, timedelta
+from typing import Any, cast
 
 from src.models import (
   DEFAULT_RATES,
@@ -1705,9 +1706,11 @@ def run_currency_tests() -> None:
   )
 
   _section("CurrencyConverter: rates cannot be changed from outside")
+  # DEFAULT_RATES is a read-only Mapping; cast to Any so the type checker lets
+  # the test attempt the forbidden write and check that it fails at runtime.
   _assert_raises(
       TypeError,
-      lambda: operator.setitem(DEFAULT_RATES, Currency.RUB, 1000.0),
+      lambda: operator.setitem(cast(Any, DEFAULT_RATES), Currency.RUB, 1000.0),
       "modify DEFAULT_RATES",
   )
   assert DEFAULT_RATES[Currency.RUB] == 77.5
