@@ -6,10 +6,13 @@ from .accounts import (
   PremiumAccount,
   SavingsAccount,
 )
+from .audit import AuditEvent, AuditLog, AuditSink, JsonlFileSink, MemorySink
 from .bank import Bank, SuspiciousActivity
 from .client import Client
 from .currency import DEFAULT_RATES, CurrencyConverter
 from .enums import (
+  AuditCategory,
+  AuditLevel,
   ClientStatus,
   Currency,
   Status,
@@ -37,6 +40,11 @@ __all__ = [
   "AbstractAccount",
   "AccountClosedError",
   "AccountFrozenError",
+  "AuditCategory",
+  "AuditEvent",
+  "AuditLevel",
+  "AuditLog",
+  "AuditSink",
   "Bank",
   "BankAccount",
   "Client",
@@ -46,6 +54,8 @@ __all__ = [
   "InsufficientFundsError",
   "InvalidOperationError",
   "InvestmentAccount",
+  "JsonlFileSink",
+  "MemorySink",
   "PremiumAccount",
   "ProcessingFailure",
   "SavingsAccount",

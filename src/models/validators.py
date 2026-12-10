@@ -82,6 +82,15 @@ def _normalize_optional_str(value: object, field_name: str) -> str | None:
   cleaned = value.strip()
   return cleaned if cleaned else None
 
+def _ensure_optional_str(value: object, field_name: str) -> str | None:
+  # Unlike _normalize_optional_str, keeps the value as is: identifiers are
+  # matched by equality, so stripping them would hide records from filters.
+  if value is not None and not isinstance(value, str):
+    raise InvalidOperationError(
+      f"Invalid {field_name}: expected str or None, got {type(value).__name__}."
+    )
+  return value
+
 def _normalize_phone(value: object, field_name: str = "phone") -> str:
   if not isinstance(value, str):
     raise InvalidOperationError(
