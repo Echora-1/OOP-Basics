@@ -163,14 +163,16 @@ class TransactionProcessor:
 
   def _execute_deposit(self, transaction: Transaction) -> float:
     account = self._get_account_for(self._receiver_id(transaction), "deposit")
-    account.deposit(self._convert(transaction.amount, transaction.currency, account.currency))
+    account._apply_deposit(
+      self._convert(transaction.amount, transaction.currency, account.currency)
+    )
     return 0.0
 
   def _execute_withdrawal(self, transaction: Transaction) -> float:
     account = self._get_account_for(self._sender_id(transaction), "withdraw")
     self._ensure_sender_currency(transaction, account)
     fee = account.withdrawal_fee(transaction.amount)
-    account.withdraw(transaction.amount)
+    account._apply_withdraw(transaction.amount)
     return fee
 
   def _execute_transfer(self, transaction: Transaction) -> float:
@@ -188,12 +190,12 @@ class TransactionProcessor:
       )
 
     fee = sender.withdrawal_fee(transaction.amount)
-    sender.withdraw(transaction.amount)
+    sender._apply_withdraw(transaction.amount)
     try:
-      receiver.deposit(received_amount)
+      receiver._apply_deposit(received_amount)
     except Exception:
       # Roll back the sender so money is never lost between the two accounts.
-      sender.deposit(round(transaction.amount + fee, 2))
+      sender._apply_deposit(round(transaction.amount + fee, 2))
       raise
     return fee
 
@@ -211,7 +213,7 @@ class TransactionProcessor:
     )
     total = round(transaction.amount + external_fee, 2)
     withdrawal_fee = sender.withdrawal_fee(total)
-    sender.withdraw(total)
+    sender._apply_withdraw(total)
     return round(external_fee + withdrawal_fee, 2)
 
   def _get_account_for(self, account_id: str, action: str) -> BankAccount:

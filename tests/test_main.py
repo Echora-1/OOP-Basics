@@ -865,12 +865,12 @@ def run_bank_tests() -> None:
   assert boris_premium.status == Status.FROZEN
   _assert_raises(
       AccountFrozenError,
-      lambda: boris_premium.withdraw(100.0),
+      lambda: bank.withdraw(boris_premium.account_id, 100.0),
       "withdraw from frozen premium account",
   )
   _assert_raises(
       AccountFrozenError,
-      lambda: boris_premium.deposit(100.0),
+      lambda: bank.deposit(boris_premium.account_id, 100.0),
       "deposit to frozen premium account",
   )
   _assert_raises(
@@ -881,7 +881,7 @@ def run_bank_tests() -> None:
 
   bank.unfreeze_account(boris_premium.account_id)
   assert boris_premium.status == Status.ACTIVE
-  boris_premium.deposit(100.0)
+  bank.deposit(boris_premium.account_id, 100.0)
   _info(f"Unfrozen premium account balance: {boris_premium.balance}")
   _assert_raises(
       InvalidOperationError,
@@ -1969,11 +1969,11 @@ class _FlakyAccount(BankAccount):
     super().__init__(*args, **kwargs)
     self.failures_left = failures
 
-  def deposit(self, amount: float) -> None:
+  def _apply_deposit(self, amount: float) -> None:
     if self.failures_left > 0:
       self.failures_left -= 1
       raise TransientError("Receiver is temporarily unavailable.")
-    super().deposit(amount)
+    super()._apply_deposit(amount)
 
 
 def run_processor_tests() -> None:

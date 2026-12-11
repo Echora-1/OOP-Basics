@@ -14,16 +14,16 @@ from .validators import _coerce_enum, _coerce_finite_number
 
 class AbstractAccount(ABC):
   def __init__(
-    self,
-    account_id: str,
-    owner: Client,
-    balance: float = 0.0,
-    status: Status = Status.ACTIVE
+    self, account_id: str, owner: Client, balance: float = 0.0, status: Status = Status.ACTIVE
   ) -> None:
     self.account_id = account_id
     self.owner = owner
     self._balance = balance
-    self.status = status
+    self._status = status
+
+  @property
+  def status(self) -> Status:
+    return self._status
 
   @property
   def balance(self) -> float:
@@ -49,23 +49,36 @@ class BankAccount(AbstractAccount):
     account_id: str | None = None,
     balance: float = 0.0,
     status: Status | str = Status.ACTIVE,
-    currency: Currency | str = Currency.USD
+    currency: Currency | str = Currency.USD,
   ) -> None:
     if not isinstance(owner, Client):
-          raise InvalidOperationError(
-              f"Invalid owner: expected Client, got {type(owner).__name__}."
-          )
+      raise InvalidOperationError(f"Invalid owner: expected Client, got {type(owner).__name__}.")
     account_id = account_id if account_id else uuid.uuid4().hex[:8]
     normalized_status = _coerce_enum(status, Status, "status")
     normalized_currency = _coerce_enum(currency, Currency, "currency")
     normalized_balance = _coerce_finite_number(balance, "balance")
     super().__init__(
-      account_id=account_id,
-      owner=owner,
-      balance=normalized_balance,
-      status=normalized_status
+      account_id=account_id, owner=owner, balance=normalized_balance, status=normalized_status
     )
-    self.currency = normalized_currency
+    self._currency = normalized_currency
+    self._managed = False
+
+  @property
+  def currency(self) -> Currency:
+    return self._currency
+
+  @property
+  def is_managed(self) -> bool:
+    return self._managed
+
+  def _mark_managed(self) -> None:
+    if self._managed:
+      raise InvalidOperationError(f"Account '{self.account_id}' is already managed by a bank.")
+
+    self._managed = True
+
+  def _set_status(self, status: Status) -> None:
+    self._status = _coerce_enum(status, Status, "status")
 
   def ensure_can_operate(self, action: str) -> None:
     if self.status == Status.CLOSED:
@@ -73,11 +86,21 @@ class BankAccount(AbstractAccount):
     if self.status == Status.FROZEN:
       raise AccountFrozenError(f"Account is frozen; {action} is not allowed.")
 
-  def deposit(self, amount: float) -> None:
+  def _ensure_not_managed(self, action: str) -> None:
+    if self.is_managed:
+      raise InvalidOperationError(
+        f"Account '{self.account_id}' is managed by a bank; use Bank.{action}() instead."
+      )
+
+  def _apply_deposit(self, amount: float) -> None:
     self.ensure_can_operate("deposit")
     normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
 
     self._balance = round(self._balance + normalized_amount, 2)
+
+  def deposit(self, amount: float) -> None:
+    self._ensure_not_managed("deposit")
+    self._apply_deposit(amount)
 
   @property
   def available_funds(self) -> float:
@@ -89,7 +112,7 @@ class BankAccount(AbstractAccount):
   def _validate_withdrawal(self, amount: float) -> None:
     pass
 
-  def withdraw(self, amount: float) -> None:
+  def _apply_withdraw(self, amount: float) -> None:
     self.ensure_can_operate("withdrawal")
     normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
     self._validate_withdrawal(normalized_amount)
@@ -97,9 +120,14 @@ class BankAccount(AbstractAccount):
     normalized_amount_with_fee = round(normalized_amount + fee, 2)
     if normalized_amount_with_fee > self.available_funds:
       raise InsufficientFundsError(
-        f"Insufficient funds: requested {normalized_amount_with_fee} (incl. fee {fee}), available {self.available_funds}."
+        f"Insufficient funds: requested {normalized_amount_with_fee} (incl. fee {fee}), "
+        f"available {self.available_funds}."
       )
     self._balance = round(self._balance - normalized_amount_with_fee, 2)
+
+  def withdraw(self, amount: float) -> None:
+    self._ensure_not_managed("withdraw")
+    self._apply_withdraw(amount)
 
   def get_account_info(self) -> dict:
     return {
@@ -111,15 +139,16 @@ class BankAccount(AbstractAccount):
       "currency": self.currency.value,
     }
 
-  def __str__(self):
-      info = self.get_account_info()
-      return (
-        f"{info['account_type']}\n"
-        f"Owner: {info['owner']}\n"
-        f"Account: {info['account_id'][-4:]}\n"
-        f"Status: {info['status']}\n"
-        f"Balance: {info['balance']} {info['currency']}"
-      )
+  def __str__(self) -> str:
+    info = self.get_account_info()
+    return (
+      f"{info['account_type']}\n"
+      f"Owner: {info['owner']}\n"
+      f"Account: {info['account_id'][-4:]}\n"
+      f"Status: {info['status']}\n"
+      f"Balance: {info['balance']} {info['currency']}"
+    )
+
 
 class SavingsAccount(BankAccount):
   def __init__(
@@ -130,10 +159,12 @@ class SavingsAccount(BankAccount):
     status: Status | str = Status.ACTIVE,
     currency: Currency | str = Currency.USD,
     min_balance: float = 100.0,
-    interest_monthly_rate: float = 0.005, # Monthly rate as a decimal fraction (0.005 = 0.5%)
+    interest_monthly_rate: float = 0.005,  # Monthly rate as a decimal fraction (0.005 = 0.5%)
   ) -> None:
     normalized_min_balance = _coerce_finite_number(min_balance, "min_balance", allow_zero=False)
-    normalized_interest_monthly_rate = _coerce_finite_number(interest_monthly_rate, "interest_monthly_rate", allow_zero=False)
+    normalized_interest_monthly_rate = _coerce_finite_number(
+      interest_monthly_rate, "interest_monthly_rate", allow_zero=False
+    )
     super().__init__(
       account_id=account_id,
       owner=owner,
@@ -141,17 +172,31 @@ class SavingsAccount(BankAccount):
       status=status,
       currency=currency,
     )
-    self.min_balance = normalized_min_balance
-    self.interest_monthly_rate = normalized_interest_monthly_rate
+    self._min_balance = normalized_min_balance
+    self._interest_monthly_rate = normalized_interest_monthly_rate
 
-  def apply_monthly_interest(self) -> None:
+  @property
+  def min_balance(self) -> float:
+    return self._min_balance
+
+  @property
+  def interest_monthly_rate(self) -> float:
+    return self._interest_monthly_rate
+
+  def _apply_monthly_interest(self) -> float:
     self.ensure_can_operate("interest")
     if self._balance < self.min_balance:
       raise InvalidOperationError(
         f"Balance must be at least minimum balance ({self.min_balance}) to apply interest."
       )
     # Very small rates on low balances may round to zero due to float and 2 decimal rounding.
-    self._balance = round(self._balance + (self._balance * self.interest_monthly_rate), 2)
+    monthly_increase = round(self._balance * self.interest_monthly_rate, 2)
+    self._balance = round(self._balance + monthly_increase, 2)
+    return monthly_increase
+
+  def apply_monthly_interest(self) -> float:
+    self._ensure_not_managed("apply_monthly_interest")
+    return self._apply_monthly_interest()
 
   @property
   def available_funds(self) -> float:
@@ -167,9 +212,7 @@ class SavingsAccount(BankAccount):
     base_str = super().__str__()
     monthly_rate_percent = round(self.interest_monthly_rate * 100, 2)
     return (
-      f"{base_str}\n"
-      f"Min balance: {self.min_balance}\n"
-      f"Interest monthly rate: {monthly_rate_percent}%"
+      f"{base_str}\nMin balance: {self.min_balance}\nInterest monthly rate: {monthly_rate_percent}%"
     )
 
 
@@ -179,13 +222,15 @@ class PremiumAccount(BankAccount):
     owner: Client,
     account_id: str | None = None,
     balance: float = 0.0,
-    status: Status| str = Status.ACTIVE,
+    status: Status | str = Status.ACTIVE,
     currency: Currency | str = Currency.USD,
     withdrawal_limit: float = 10000.0,
     overdraft_limit: float = 100.0,
     fixed_fee: float = 1.5,
   ) -> None:
-    normalized_withdrawal_limit = _coerce_finite_number(withdrawal_limit, "withdrawal_limit", allow_zero=False)
+    normalized_withdrawal_limit = _coerce_finite_number(
+      withdrawal_limit, "withdrawal_limit", allow_zero=False
+    )
     normalized_overdraft_limit = _coerce_finite_number(overdraft_limit, "overdraft_limit")
     normalized_fixed_fee = _coerce_finite_number(fixed_fee, "fixed_fee")
 
@@ -196,9 +241,21 @@ class PremiumAccount(BankAccount):
       status=status,
       currency=currency,
     )
-    self.withdrawal_limit = normalized_withdrawal_limit
-    self.overdraft_limit = normalized_overdraft_limit
-    self.fixed_fee = normalized_fixed_fee
+    self._withdrawal_limit = normalized_withdrawal_limit
+    self._overdraft_limit = normalized_overdraft_limit
+    self._fixed_fee = normalized_fixed_fee
+
+  @property
+  def withdrawal_limit(self) -> float:
+    return self._withdrawal_limit
+
+  @property
+  def overdraft_limit(self) -> float:
+    return self._overdraft_limit
+
+  @property
+  def fixed_fee(self) -> float:
+    return self._fixed_fee
 
   @property
   def available_funds(self) -> float:
@@ -231,6 +288,7 @@ class PremiumAccount(BankAccount):
 
 
 ALLOWED_ASSET_TYPES = ("stocks", "bonds", "etf")
+
 
 def _normalize_portfolio(portfolio: object) -> dict:
   if portfolio is None:
@@ -281,11 +339,15 @@ class InvestmentAccount(BankAccount):
       currency=currency,
     )
 
-    self.portfolio = normalized_portfolio
+    self._portfolio = normalized_portfolio
+
+  @property
+  def portfolio(self) -> dict[str, float]:
+    return self._portfolio.copy()
 
   @property
   def invested(self) -> float:
-    return round(sum(self.portfolio.values()), 2)
+    return round(sum(self._portfolio.values()), 2)
 
   @property
   def cash(self) -> float:
@@ -302,7 +364,7 @@ class InvestmentAccount(BankAccount):
     if asset_type not in ALLOWED_ASSET_TYPES:
       raise InvalidOperationError(f"Unsupported asset type: {asset_type}.")
 
-  def buy(self, asset_type: str, amount: float) -> None:
+  def _apply_buy(self, asset_type: str, amount: float) -> None:
     self.ensure_can_operate("buy")
     self._validate_asset_type(asset_type, "buy")
     normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
@@ -311,22 +373,26 @@ class InvestmentAccount(BankAccount):
         f"Insufficient cash to buy '{asset_type}': "
         f"requested {normalized_amount}, available {self.cash}."
       )
-    self.portfolio[asset_type] = round(
-      self.portfolio[asset_type] + normalized_amount, 2
-    )
+    self._portfolio[asset_type] = round(self._portfolio[asset_type] + normalized_amount, 2)
 
-  def sell(self, asset_type: str, amount: float) -> None:
+  def buy(self, asset_type: str, amount: float) -> None:
+    self._ensure_not_managed("buy_asset")
+    self._apply_buy(asset_type, amount)
+
+  def _apply_sell(self, asset_type: str, amount: float) -> None:
     self.ensure_can_operate("sell")
     self._validate_asset_type(asset_type, "sell")
     normalized_amount = _coerce_finite_number(amount, "amount", allow_zero=False)
-    if normalized_amount > self.portfolio[asset_type]:
+    if normalized_amount > self._portfolio[asset_type]:
       raise InsufficientFundsError(
         f"Insufficient '{asset_type}' to sell: "
-        f"requested {normalized_amount}, available {self.portfolio[asset_type]}."
+        f"requested {normalized_amount}, available {self._portfolio[asset_type]}."
       )
-    self.portfolio[asset_type] = round(
-      self.portfolio[asset_type] - normalized_amount, 2
-    )
+    self._portfolio[asset_type] = round(self._portfolio[asset_type] - normalized_amount, 2)
+
+  def sell(self, asset_type: str, amount: float) -> None:
+    self._ensure_not_managed("sell_asset")
+    self._apply_sell(asset_type, amount)
 
   def project_yearly_growth(self, growth_rates: object) -> float:
     if not isinstance(growth_rates, dict):
@@ -339,25 +405,20 @@ class InvestmentAccount(BankAccount):
       if asset_type not in ALLOWED_ASSET_TYPES:
         raise InvalidOperationError(f"Unsupported asset type: {asset_type}.")
       normalized_rate = _coerce_finite_number(rate, "rate", allow_zero=True)
-      total_growth += self.portfolio[asset_type] * normalized_rate
+      total_growth += self._portfolio[asset_type] * normalized_rate
 
     return round(total_growth, 2)
 
   def get_account_info(self) -> dict:
     info = super().get_account_info()
     info["cash"] = self.cash
-    info["portfolio"] = dict(self.portfolio)
+    info["portfolio"] = dict(self._portfolio)
     return info
 
   def __str__(self) -> str:
     base_str = super().__str__()
     positions = "\n".join(
       f"  - {asset_type}: {amount:.2f} {self.currency.value}"
-      for asset_type, amount in self.portfolio.items()
+      for asset_type, amount in self._portfolio.items()
     )
-    return (
-      f"{base_str}\n"
-      f"Cash: {self.cash:.2f} {self.currency.value}\n"
-      f"Portfolio:\n"
-      f"{positions}"
-    )
+    return f"{base_str}\nCash: {self.cash:.2f} {self.currency.value}\nPortfolio:\n{positions}"

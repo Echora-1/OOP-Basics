@@ -32,25 +32,25 @@ class SuspiciousActivity:
 
 class Bank:
   ACCOUNT_TYPE_MAP: ClassVar[dict[str, type[BankAccount]]] = {
-      "bank": BankAccount,
-      "bankaccount": BankAccount,
-      "savings": SavingsAccount,
-      "savingsaccount": SavingsAccount,
-      "premium": PremiumAccount,
-      "premiumaccount": PremiumAccount,
-      "investment": InvestmentAccount,
-      "investmentaccount": InvestmentAccount,
+    "bank": BankAccount,
+    "bankaccount": BankAccount,
+    "savings": SavingsAccount,
+    "savingsaccount": SavingsAccount,
+    "premium": PremiumAccount,
+    "premiumaccount": PremiumAccount,
+    "investment": InvestmentAccount,
+    "investmentaccount": InvestmentAccount,
   }
   MAX_FAILED_ATTEMPTS = 3
   NIGHT_START_HOUR = 0
   NIGHT_END_HOUR = 5
 
   def __init__(
-      self,
-      name: str = "Bank",
-      *,
-      clock: Callable[[], datetime] = datetime.now,
-      converter: CurrencyConverter | None = None,
+    self,
+    name: str = "Bank",
+    *,
+    clock: Callable[[], datetime] = datetime.now,
+    converter: CurrencyConverter | None = None,
   ) -> None:
     self.name = _normalize_non_empty_str(name, "name")
     self._clock = clock
@@ -60,10 +60,10 @@ class Bank:
     self._client_pins: dict[str, str] = {}
     self._suspicious_events: list[SuspiciousActivity] = []
     self._processor = TransactionProcessor(
-        self,
-        CurrencyConverter() if converter is None else converter,
-        TransactionQueue(clock=clock),
-        clock=clock,
+      self,
+      CurrencyConverter() if converter is None else converter,
+      TransactionQueue(clock=clock),
+      clock=clock,
     )
 
   @property
@@ -78,52 +78,46 @@ class Bank:
     return self.NIGHT_START_HOUR <= current_time.hour < self.NIGHT_END_HOUR
 
   def _flag_suspicious(
-      self,
-      *,
-      action: str,
-      reason: str,
-      client_id: str | None = None,
-      account_id: str | None = None,
-      timestamp: datetime | None = None,
+    self,
+    *,
+    action: str,
+    reason: str,
+    client_id: str | None = None,
+    account_id: str | None = None,
+    timestamp: datetime | None = None,
   ) -> None:
     event = SuspiciousActivity(
-        timestamp=timestamp if timestamp is not None else self._clock(),
-        action=action,
-        reason=reason,
-        client_id=client_id,
-        account_id=account_id,
+      timestamp=timestamp if timestamp is not None else self._clock(),
+      action=action,
+      reason=reason,
+      client_id=client_id,
+      account_id=account_id,
     )
     self._suspicious_events.append(event)
 
   def ensure_operating_hours(
-      self,
-      *,
-      action: str,
-      client_id: str | None = None,
-      account_id: str | None = None,
+    self,
+    *,
+    action: str,
+    client_id: str | None = None,
+    account_id: str | None = None,
   ) -> None:
     now = self._clock()
     if self._is_night_window(now):
       self._flag_suspicious(
-          action=action,
-          reason="Operation attempted during night restriction window (00:00-05:00).",
-          client_id=client_id,
-          account_id=account_id,
-          timestamp=now,
+        action=action,
+        reason="Operation attempted during night restriction window (00:00-05:00).",
+        client_id=client_id,
+        account_id=account_id,
+        timestamp=now,
       )
-      raise InvalidOperationError(
-          "Operations are prohibited between 00:00 and 05:00."
-      )
+      raise InvalidOperationError("Operations are prohibited between 00:00 and 05:00.")
 
   def add_client(self, client: Client, pin: str) -> Client:
     if not isinstance(client, Client):
-      raise InvalidOperationError(
-        f"Invalid client: expected Client, got {type(client).__name__}."
-      )
+      raise InvalidOperationError(f"Invalid client: expected Client, got {type(client).__name__}.")
     if client.client_id in self._clients:
-      raise InvalidOperationError(
-        f"Client '{client.client_id}' is already registered."
-      )
+      raise InvalidOperationError(f"Client '{client.client_id}' is already registered.")
 
     normalized_pin = _normalize_pin(pin)
 
@@ -150,27 +144,24 @@ class Bank:
   def open_account(self, account: AccountT) -> AccountT:
     if not isinstance(account, BankAccount):
       raise InvalidOperationError(
-          f"Invalid account: expected BankAccount, got {type(account).__name__}."
+        f"Invalid account: expected BankAccount, got {type(account).__name__}."
       )
     self.ensure_operating_hours(
-        action="open_account",
-        client_id=account.owner.client_id,
-        account_id=account.account_id,
+      action="open_account",
+      client_id=account.owner.client_id,
+      account_id=account.account_id,
     )
     if account.account_id in self._accounts:
-      raise InvalidOperationError(
-          f"Account '{account.account_id}' is already opened."
-      )
+      raise InvalidOperationError(f"Account '{account.account_id}' is already opened.")
 
     client = self.get_client(account.owner.client_id)
     if client.status == ClientStatus.BLOCKED:
-      raise InvalidOperationError(
-          f"Cannot open account for blocked client '{client.client_id}'."
-      )
+      raise InvalidOperationError(f"Cannot open account for blocked client '{client.client_id}'.")
 
     self._accounts[account.account_id] = account
     if account.account_id not in client.account_ids:
       client.account_ids.append(account.account_id)
+    account._mark_managed()
     return account
 
   def close_account(self, account_id: str) -> BankAccount:
@@ -179,19 +170,17 @@ class Bank:
     if account.status == Status.CLOSED:
       raise InvalidOperationError(f"Account '{account_id}' is already closed.")
 
-    account.status = Status.CLOSED
+    account._set_status(Status.CLOSED)
     return account
 
   def freeze_account(self, account_id: str) -> BankAccount:
     self.ensure_operating_hours(action="freeze_account", account_id=account_id)
     account = self.get_account(account_id)
     if account.status == Status.CLOSED:
-      raise InvalidOperationError(
-          f"Cannot freeze closed account '{account_id}'."
-      )
+      raise InvalidOperationError(f"Cannot freeze closed account '{account_id}'.")
     if account.status == Status.FROZEN:
       raise InvalidOperationError(f"Account '{account_id}' is already frozen.")
-    account.status = Status.FROZEN
+    account._set_status(Status.FROZEN)
     return account
 
   def unfreeze_account(self, account_id: str) -> BankAccount:
@@ -199,9 +188,9 @@ class Bank:
     account = self.get_account(account_id)
     if account.status != Status.FROZEN:
       raise InvalidOperationError(
-          f"Cannot unfreeze account '{account_id}' with status '{account.status.value}'."
+        f"Cannot unfreeze account '{account_id}' with status '{account.status.value}'."
       )
-    account.status = Status.ACTIVE
+    account._set_status(Status.ACTIVE)
     return account
 
   def get_operable_account(self, account_id: str, action: str) -> BankAccount:
@@ -216,58 +205,72 @@ class Bank:
   def deposit(self, account_id: str, amount: float) -> BankAccount:
     account = self.get_account(account_id)
     self._processor.process(
-        Transaction(
-            TransactionType.DEPOSIT, amount, account.currency,
-            to_account_id=account.account_id, clock=self._clock,
-        )
+      Transaction(
+        TransactionType.DEPOSIT,
+        amount,
+        account.currency,
+        to_account_id=account.account_id,
+        clock=self._clock,
+      )
     )
     return account
 
   def withdraw(self, account_id: str, amount: float) -> BankAccount:
     account = self.get_account(account_id)
     self._processor.process(
-        Transaction(
-            TransactionType.WITHDRAWAL, amount, account.currency,
-            from_account_id=account.account_id, clock=self._clock,
-        )
+      Transaction(
+        TransactionType.WITHDRAWAL,
+        amount,
+        account.currency,
+        from_account_id=account.account_id,
+        clock=self._clock,
+      )
     )
     return account
 
   def transfer(
-      self,
-      from_account_id: str,
-      to_account_id: str,
-      amount: float,
+    self,
+    from_account_id: str,
+    to_account_id: str,
+    amount: float,
   ) -> tuple[BankAccount, BankAccount]:
     from_account = self.get_account(from_account_id)
     to_account = self.get_account(to_account_id)
     self._processor.process(
-        Transaction(
-            TransactionType.TRANSFER, amount, from_account.currency,
-            from_account.account_id, to_account.account_id, clock=self._clock,
-        )
+      Transaction(
+        TransactionType.TRANSFER,
+        amount,
+        from_account.currency,
+        from_account.account_id,
+        to_account.account_id,
+        clock=self._clock,
+      )
     )
     return from_account, to_account
 
   def external_transfer(
-      self,
-      from_account_id: str,
-      external_account_id: str,
-      amount: float,
+    self,
+    from_account_id: str,
+    external_account_id: str,
+    amount: float,
   ) -> Transaction:
     from_account = self.get_account(from_account_id)
     return self._processor.process(
-        Transaction(
-            TransactionType.EXTERNAL_TRANSFER, amount, from_account.currency,
-            from_account.account_id, external_account_id, clock=self._clock,
-        )
+      Transaction(
+        TransactionType.EXTERNAL_TRANSFER,
+        amount,
+        from_account.currency,
+        from_account.account_id,
+        external_account_id,
+        clock=self._clock,
+      )
     )
 
   def schedule(
-      self,
-      transaction: Transaction,
-      priority: TransactionPriority | str = TransactionPriority.MEDIUM,
-      scheduled_at: datetime | str | None = None,
+    self,
+    transaction: Transaction,
+    priority: TransactionPriority | str = TransactionPriority.MEDIUM,
+    scheduled_at: datetime | str | None = None,
   ) -> Transaction:
     return self._processor.schedule(transaction, priority, scheduled_at)
 
@@ -277,40 +280,47 @@ class Bank:
   def process_scheduled(self) -> list[Transaction]:
     return self._processor.process_scheduled()
 
-  def _get_investment_account(
-      self, account_id: str, action: str
-  ) -> InvestmentAccount:
+  def _get_investment_account(self, account_id: str, action: str) -> InvestmentAccount:
     account = self.get_operable_account(account_id, action)
     if not isinstance(account, InvestmentAccount):
       raise InvalidOperationError(
-          f"Account '{account_id}' is {type(account).__name__}; "
-          f"{action} is only available for InvestmentAccount."
+        f"Account '{account_id}' is {type(account).__name__}; "
+        f"{action} is only available for InvestmentAccount."
       )
     return account
 
-  def buy_asset(
-      self, account_id: str, asset_type: str, amount: float
-  ) -> InvestmentAccount:
+  def buy_asset(self, account_id: str, asset_type: str, amount: float) -> InvestmentAccount:
     account = self._get_investment_account(account_id, "buy_asset")
     self.ensure_operating_hours(
-        action="buy_asset",
-        client_id=account.owner.client_id,
-        account_id=account_id,
+      action="buy_asset",
+      client_id=account.owner.client_id,
+      account_id=account_id,
     )
-    account.buy(asset_type, amount)
+    account._apply_buy(asset_type, amount)
     return account
 
-  def sell_asset(
-      self, account_id: str, asset_type: str, amount: float
-  ) -> InvestmentAccount:
+  def sell_asset(self, account_id: str, asset_type: str, amount: float) -> InvestmentAccount:
     account = self._get_investment_account(account_id, "sell_asset")
     self.ensure_operating_hours(
-        action="sell_asset",
-        client_id=account.owner.client_id,
-        account_id=account_id,
+      action="sell_asset",
+      client_id=account.owner.client_id,
+      account_id=account_id,
     )
-    account.sell(asset_type, amount)
+    account._apply_sell(asset_type, amount)
     return account
+
+  def _get_savings_account(self, account_id: str, action: str) -> SavingsAccount:
+    account = self.get_account(account_id)
+    if not isinstance(account, SavingsAccount):
+      raise InvalidOperationError(
+        f"Account '{account_id}' is {type(account).__name__}; "
+        f"{action} is only available for SavingsAccount."
+      )
+    return account
+
+  def apply_monthly_interest(self, account_id: str) -> float:
+    account = self._get_savings_account(account_id, "apply_monthly_interest")
+    return account._apply_monthly_interest()
 
   def authenticate_client(self, client_id: str, pin: str) -> Client:
     client = self.get_client(client_id)
@@ -321,10 +331,7 @@ class Bank:
 
     try:
       normalized_pin = _normalize_pin(pin)
-      is_match = (
-          self._client_pins.get(cid) is not None
-          and normalized_pin == self._client_pins[cid]
-      )
+      is_match = self._client_pins.get(cid) is not None and normalized_pin == self._client_pins[cid]
     except InvalidOperationError:
       is_match = False
 
@@ -338,18 +345,15 @@ class Bank:
     if attempts >= self.MAX_FAILED_ATTEMPTS:
       client.status = ClientStatus.BLOCKED
       self._flag_suspicious(
-          action="authenticate_client",
-          reason="Client blocked after max failed PIN attempts.",
-          client_id=cid,
+        action="authenticate_client",
+        reason="Client blocked after max failed PIN attempts.",
+        client_id=cid,
       )
-      raise InvalidOperationError(
-          f"Client '{cid}' blocked after {attempts} failed login attempts."
-      )
+      raise InvalidOperationError(f"Client '{cid}' blocked after {attempts} failed login attempts.")
 
     remaining = self.MAX_FAILED_ATTEMPTS - attempts
     raise InvalidOperationError(
-        f"Authentication failed for client '{cid}'. Remaining attempts:"
-        f" {remaining}."
+      f"Authentication failed for client '{cid}'. Remaining attempts: {remaining}."
     )
 
   def _resolve_account_type(self, account_type: type[BankAccount] | str | None):
@@ -358,56 +362,44 @@ class Bank:
 
     if isinstance(account_type, type):
       if not issubclass(account_type, BankAccount):
-        raise InvalidOperationError(
-          "account_type must be a subclass of BankAccount."
-        )
+        raise InvalidOperationError("account_type must be a subclass of BankAccount.")
       return account_type
 
     if isinstance(account_type, str):
       key = account_type.strip().lower()
       if not key:
-        raise InvalidOperationError(
-          "account_type cannot be empty or whitespace."
-        )
+        raise InvalidOperationError("account_type cannot be empty or whitespace.")
       resolved = self.ACCOUNT_TYPE_MAP.get(key)
       if resolved is None:
         raise InvalidOperationError(f"Unknown account type: '{account_type}'.")
       return resolved
 
-    raise InvalidOperationError(
-      "account_type must be a BankAccount subclass, a str, or None."
-    )
+    raise InvalidOperationError("account_type must be a BankAccount subclass, a str, or None.")
 
   def search_accounts(
-      self,
-      client_id: str | None,
-      account_type: type[BankAccount] | str | None,
-      status: Status| str | None
-    ) -> list[BankAccount]:
+    self,
+    client_id: str | None,
+    account_type: type[BankAccount] | str | None,
+    status: Status | str | None,
+  ) -> list[BankAccount]:
 
-      target_account_type = self._resolve_account_type(account_type)
-      target_status = (
-          None
-          if status is None
-          else _coerce_enum(status, Status, "account status")
-      )
+    target_account_type = self._resolve_account_type(account_type)
+    target_status = None if status is None else _coerce_enum(status, Status, "account status")
 
-      if client_id is not None:
-        client = self.get_client(client_id)
-        candidates = [
-          self._accounts[acc_id]
-          for acc_id in client.account_ids
-          if acc_id in self._accounts
-        ]
-      else:
-        candidates = list(self._accounts.values())
-
-      return [
-        acc
-        for acc in candidates
-        if (target_account_type is None or isinstance(acc, target_account_type))
-        and (target_status is None or acc.status == target_status)
+    if client_id is not None:
+      client = self.get_client(client_id)
+      candidates = [
+        self._accounts[acc_id] for acc_id in client.account_ids if acc_id in self._accounts
       ]
+    else:
+      candidates = list(self._accounts.values())
+
+    return [
+      acc
+      for acc in candidates
+      if (target_account_type is None or isinstance(acc, target_account_type))
+      and (target_status is None or acc.status == target_status)
+    ]
 
   @staticmethod
   def _sum_by_currency(accounts: list[BankAccount]) -> dict[Currency, float]:
@@ -419,24 +411,20 @@ class Bank:
     return totals
 
   def _client_totals(self, client: Client) -> dict[Currency, float]:
-    return self._sum_by_currency([
-      self._accounts[acc_id]
-      for acc_id in client.account_ids
-      if acc_id in self._accounts
-    ])
+    return self._sum_by_currency(
+      [self._accounts[acc_id] for acc_id in client.account_ids if acc_id in self._accounts]
+    )
 
   def get_total_balance(self) -> dict[Currency, float]:
     return self._sum_by_currency(list(self._accounts.values()))
 
   def get_clients_ranking(
-      self,
-      currency: Currency | str = Currency.USD,
-      limit: int | None = None,
+    self,
+    currency: Currency | str = Currency.USD,
+    limit: int | None = None,
   ) -> list[tuple[Client, float]]:
     target_currency = _coerce_enum(currency, Currency, "currency")
-    if limit is not None and (
-        isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
-    ):
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
       raise InvalidOperationError("limit must be a positive int or None.")
 
     ranking = [
