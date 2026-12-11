@@ -9,14 +9,23 @@ from .accounts import (
   PremiumAccount,
   SavingsAccount,
 )
+from .audit import AuditEvent, AuditLog
 from .client import Client
 from .currency import CurrencyConverter
-from .enums import ClientStatus, Currency, Status, TransactionPriority, TransactionType
+from .enums import (
+  AuditCategory,
+  AuditLevel,
+  ClientStatus,
+  Currency,
+  Status,
+  TransactionPriority,
+  TransactionType,
+)
 from .exceptions import InvalidOperationError
 from .processor import ProcessingFailure, TransactionProcessor
 from .transaction import Transaction
 from .transaction_queue import TransactionQueue
-from .validators import _coerce_enum, _normalize_non_empty_str, _normalize_pin
+from .validators import _coerce_enum, _ensure_instance, _normalize_non_empty_str, _normalize_pin
 
 AccountT = TypeVar("AccountT", bound=BankAccount)
 
@@ -28,6 +37,16 @@ class SuspiciousActivity:
   reason: str
   client_id: str | None = None
   account_id: str | None = None
+
+  @classmethod
+  def from_audit_event(cls, event: AuditEvent) -> "SuspiciousActivity":
+    return cls(
+      timestamp=event.timestamp,
+      action=event.action,
+      reason=event.message,
+      client_id=event.client_id,
+      account_id=event.account_id,
+    )
 
 
 class Bank:
@@ -51,6 +70,7 @@ class Bank:
     *,
     clock: Callable[[], datetime] = datetime.now,
     converter: CurrencyConverter | None = None,
+    audit_log: AuditLog | None = None,
   ) -> None:
     self.name = _normalize_non_empty_str(name, "name")
     self._clock = clock
@@ -58,17 +78,30 @@ class Bank:
     self._accounts: dict[str, BankAccount] = {}
     self._failed_login_attempts: dict[str, int] = {}
     self._client_pins: dict[str, str] = {}
-    self._suspicious_events: list[SuspiciousActivity] = []
+    # One log for the whole bank: the processor writes to the same instance.
+    self._audit_log = (
+      AuditLog(clock=clock)
+      if audit_log is None
+      else _ensure_instance(audit_log, AuditLog, "audit_log")
+    )
     self._processor = TransactionProcessor(
       self,
       CurrencyConverter() if converter is None else converter,
       TransactionQueue(clock=clock),
       clock=clock,
+      audit_log=self._audit_log,
     )
 
   @property
+  def audit_log(self) -> AuditLog:
+    return self._audit_log
+
+  @property
   def suspicious_events(self) -> list[SuspiciousActivity]:
-    return list(self._suspicious_events)
+    return [
+      SuspiciousActivity.from_audit_event(e)
+      for e in self._audit_log.filter(category=AuditCategory.SECURITY)
+    ]
 
   @property
   def processing_failures(self) -> list[ProcessingFailure]:
@@ -84,16 +117,15 @@ class Bank:
     reason: str,
     client_id: str | None = None,
     account_id: str | None = None,
-    timestamp: datetime | None = None,
   ) -> None:
-    event = SuspiciousActivity(
-      timestamp=timestamp if timestamp is not None else self._clock(),
-      action=action,
-      reason=reason,
+    self._audit_log.log(
+      AuditLevel.WARNING,
+      AuditCategory.SECURITY,
+      action,
+      reason,
       client_id=client_id,
       account_id=account_id,
     )
-    self._suspicious_events.append(event)
 
   def ensure_operating_hours(
     self,
@@ -109,7 +141,6 @@ class Bank:
         reason="Operation attempted during night restriction window (00:00-05:00).",
         client_id=client_id,
         account_id=account_id,
-        timestamp=now,
       )
       raise InvalidOperationError("Operations are prohibited between 00:00 and 05:00.")
 

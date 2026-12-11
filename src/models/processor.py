@@ -1,11 +1,19 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from .accounts import BankAccount
+from .audit import AuditEvent, AuditLog
 from .currency import CurrencyConverter
-from .enums import Currency, TransactionPriority, TransactionStatus, TransactionType
+from .enums import (
+  AuditCategory,
+  AuditLevel,
+  Currency,
+  TransactionPriority,
+  TransactionStatus,
+  TransactionType,
+)
 from .exceptions import InvalidOperationError, TransientError
 from .transaction import Transaction
 from .transaction_queue import TransactionQueue
@@ -24,6 +32,32 @@ class ProcessingFailure:
   message: str
   will_retry: bool = False
 
+  # Marks audit events that can be read back as a ProcessingFailure: other
+  # TRANSACTION events (e.g. risk blocks) may share the category and level.
+  EVENT_KIND: ClassVar[str] = "processing_failure"
+
+  @classmethod
+  def is_failure_event(cls, event: AuditEvent) -> bool:
+    return event.details.get("event_kind") == cls.EVENT_KIND
+
+  @classmethod
+  def from_audit_event(cls, event: AuditEvent) -> "ProcessingFailure":
+    details = event.details
+    missing = {"attempt", "error_type", "will_retry"} - details.keys()
+    if not cls.is_failure_event(event) or event.transaction_id is None or missing:
+      raise InvalidOperationError(
+        f"Audit event '{event.action}' is not a processing failure event"
+        f" (missing: {sorted(missing) or 'event_kind or transaction_id'})."
+      )
+    return cls(
+      transaction_id=event.transaction_id,
+      timestamp=event.timestamp,
+      attempt=details["attempt"],
+      error_type=details["error_type"],
+      message=event.message,
+      will_retry=details["will_retry"],
+    )
+
 
 class TransactionProcessor:
   MAX_ATTEMPTS = 3
@@ -37,6 +71,7 @@ class TransactionProcessor:
     queue: TransactionQueue,
     *,
     clock: Callable[[], datetime] = datetime.now,
+    audit_log: AuditLog | None = None,
   ) -> None:
     # bank is not validated with isinstance: Bank creates the processor itself,
     # and importing Bank at runtime would create a circular import.
@@ -44,7 +79,11 @@ class TransactionProcessor:
     self._converter = _ensure_instance(converter, CurrencyConverter, "converter")
     self._queue = _ensure_instance(queue, TransactionQueue, "queue")
     self._clock = clock
-    self._error_log: list[ProcessingFailure] = []
+    self._audit_log = (
+      AuditLog(clock=clock)
+      if audit_log is None
+      else _ensure_instance(audit_log, AuditLog, "audit_log")
+    )
     self._attempts: dict[str, int] = {}
     self._priorities: dict[str, TransactionPriority] = {}
     self._handlers: dict[TransactionType, Callable[[Transaction], float]] = {
@@ -56,7 +95,11 @@ class TransactionProcessor:
 
   @property
   def error_log(self) -> list[ProcessingFailure]:
-    return list(self._error_log)
+    return [
+      ProcessingFailure.from_audit_event(e)
+      for e in self._audit_log.filter(category=AuditCategory.TRANSACTION)
+      if ProcessingFailure.is_failure_event(e)
+    ]
 
   def process(self, transaction: Transaction) -> Transaction:
     self._ensure_processable(transaction)
@@ -125,6 +168,13 @@ class TransactionProcessor:
   def _complete(self, transaction: Transaction, fee: float) -> None:
     transaction.complete(fee)
     self._forget(transaction.transaction_id)
+    self._log_transaction_event(
+      transaction,
+      AuditLevel.INFO,
+      f"{transaction.transaction_type.value} of {transaction.amount} "
+      f"{transaction.currency.value} completed, fee {fee}.",
+      {"fee": fee},
+    )
 
   def _reject(self, transaction: Transaction, exc: Exception, attempt: int) -> None:
     self._log_failure(transaction, exc, attempt, will_retry=False)
@@ -146,16 +196,57 @@ class TransactionProcessor:
   def _log_failure(
     self, transaction: Transaction, exc: Exception, attempt: int, *, will_retry: bool
   ) -> None:
-    self._error_log.append(
-      ProcessingFailure(
-        transaction_id=transaction.transaction_id,
-        timestamp=self._clock(),
-        attempt=attempt,
-        error_type=type(exc).__name__,
-        message=str(exc),
-        will_retry=will_retry,
-      )
+    # A retry is a warning; a final rejection is an error.
+    self._log_transaction_event(
+      transaction,
+      AuditLevel.WARNING if will_retry else AuditLevel.ERROR,
+      str(exc) or type(exc).__name__,
+      {
+        "event_kind": ProcessingFailure.EVENT_KIND,
+        "attempt": attempt,
+        "error_type": type(exc).__name__,
+        "will_retry": will_retry,
+      },
     )
+
+  def _log_transaction_event(
+    self,
+    transaction: Transaction,
+    level: AuditLevel,
+    message: str,
+    extra_details: dict[str, object],
+  ) -> None:
+    account_id, client_id = self._parties(transaction)
+    self._audit_log.log(
+      level,
+      AuditCategory.TRANSACTION,
+      transaction.transaction_type.value.lower(),
+      message,
+      client_id=client_id,
+      account_id=account_id,
+      transaction_id=transaction.transaction_id,
+      details={
+        "transaction_type": transaction.transaction_type.value,
+        "amount": transaction.amount,
+        "currency": transaction.currency.value,
+        "from_account_id": transaction.from_account_id,
+        "to_account_id": transaction.to_account_id,
+        **extra_details,
+      },
+    )
+
+  def _parties(self, transaction: Transaction) -> tuple[str, str | None]:
+    """Account the event is filed under (sender, or receiver for a deposit)
+    and its owner. The owner is None when the account is not in the bank:
+    the log must record the failure, not fail on the lookup."""
+    account_id = (
+      self._sender_id(transaction)
+      if transaction.from_account_id is not None
+      else self._receiver_id(transaction)
+    )
+    if not self._bank.has_account(account_id):
+      return account_id, None
+    return account_id, self._bank.get_account(account_id).owner.client_id
 
   def _forget(self, transaction_id: str) -> None:
     self._attempts.pop(transaction_id, None)
