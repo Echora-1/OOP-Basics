@@ -15,6 +15,7 @@ from .enums import (
   AuditLevel,
   ClientStatus,
   Currency,
+  RiskLevel,
   Status,
   TransactionPriority,
   TransactionStatus,
@@ -28,6 +29,14 @@ from .exceptions import (
   TransientError,
 )
 from .processor import ProcessingFailure, TransactionProcessor
+from .risk import (
+  RiskAnalyzer,
+  RiskAssessment,
+  RiskConfig,
+  RiskContext,
+  RiskRule,
+  RiskSignal,
+)
 from .transaction import Transaction
 from .transaction_queue import TransactionQueue
 from .validators import MAX_CLIENT_AGE, MIN_CLIENT_AGE
@@ -58,6 +67,13 @@ __all__ = [
   "MemorySink",
   "PremiumAccount",
   "ProcessingFailure",
+  "RiskAnalyzer",
+  "RiskAssessment",
+  "RiskConfig",
+  "RiskContext",
+  "RiskLevel",
+  "RiskRule",
+  "RiskSignal",
   "SavingsAccount",
   "Status",
   "SuspiciousActivity",

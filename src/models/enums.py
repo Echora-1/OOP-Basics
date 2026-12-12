@@ -52,3 +52,9 @@ class AuditCategory(Enum):
   RISK = "RISK"
   SECURITY = "SECURITY"
   AUTH = "AUTH"
+
+
+class RiskLevel(IntEnum):
+  LOW = 1
+  MEDIUM = 2
+  HIGH = 3
