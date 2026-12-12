@@ -1,5 +1,6 @@
 import uuid
 from abc import ABC, abstractmethod
+from datetime import datetime
 
 from .client import Client
 from .enums import Currency, Status
@@ -9,7 +10,7 @@ from .exceptions import (
   InsufficientFundsError,
   InvalidOperationError,
 )
-from .validators import _coerce_enum, _coerce_finite_number
+from .validators import _coerce_enum, _coerce_finite_number, _normalize_datetime
 
 
 class AbstractAccount(ABC):
@@ -61,21 +62,26 @@ class BankAccount(AbstractAccount):
       account_id=account_id, owner=owner, balance=normalized_balance, status=normalized_status
     )
     self._currency = normalized_currency
-    self._managed = False
+    # Set once by Bank.open_account with the bank's clock; None for a free account.
+    self._opened_at: datetime | None = None
 
   @property
   def currency(self) -> Currency:
     return self._currency
 
   @property
+  def opened_at(self) -> datetime | None:
+    return self._opened_at
+
+  @property
   def is_managed(self) -> bool:
-    return self._managed
+    # Derived from opened_at, so "managed" and "opened" can never disagree.
+    return self._opened_at is not None
 
-  def _mark_managed(self) -> None:
-    if self._managed:
+  def _mark_managed(self, opened_at: datetime) -> None:
+    if self.is_managed:
       raise InvalidOperationError(f"Account '{self.account_id}' is already managed by a bank.")
-
-    self._managed = True
+    self._opened_at = _normalize_datetime(opened_at, "opened_at")
 
   def _set_status(self, status: Status) -> None:
     self._status = _coerce_enum(status, Status, "status")
@@ -137,6 +143,7 @@ class BankAccount(AbstractAccount):
       "status": self.status.value,
       "balance": self._balance,
       "currency": self.currency.value,
+      "opened_at": None if self._opened_at is None else self._opened_at.isoformat(),
     }
 
   def __str__(self) -> str:

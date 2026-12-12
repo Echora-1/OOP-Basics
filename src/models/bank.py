@@ -192,7 +192,7 @@ class Bank:
     self._accounts[account.account_id] = account
     if account.account_id not in client.account_ids:
       client.account_ids.append(account.account_id)
-    account._mark_managed()
+    account._mark_managed(self._clock())
     return account
 
   def close_account(self, account_id: str) -> BankAccount:
