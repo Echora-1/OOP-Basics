@@ -10,11 +10,13 @@ from .enums import (
   AuditCategory,
   AuditLevel,
   Currency,
+  RiskLevel,
   TransactionPriority,
   TransactionStatus,
   TransactionType,
 )
-from .exceptions import InvalidOperationError, TransientError
+from .exceptions import InvalidOperationError, RiskBlockedError, TransientError
+from .risk import RiskAnalyzer, RiskAssessment
 from .transaction import Transaction
 from .transaction_queue import TransactionQueue
 from .validators import _coerce_enum, _ensure_instance, _normalize_non_empty_str
@@ -72,6 +74,7 @@ class TransactionProcessor:
     *,
     clock: Callable[[], datetime] = datetime.now,
     audit_log: AuditLog | None = None,
+    risk_analyzer: RiskAnalyzer | None = None,
   ) -> None:
     # bank is not validated with isinstance: Bank creates the processor itself,
     # and importing Bank at runtime would create a circular import.
@@ -83,6 +86,11 @@ class TransactionProcessor:
       AuditLog(clock=clock)
       if audit_log is None
       else _ensure_instance(audit_log, AuditLog, "audit_log")
+    )
+    self._risk_analyzer = (
+      RiskAnalyzer(self._converter, clock=clock, account_lookup=self._find_account)
+      if risk_analyzer is None
+      else _ensure_instance(risk_analyzer, RiskAnalyzer, "risk_analyzer")
     )
     self._attempts: dict[str, int] = {}
     self._priorities: dict[str, TransactionPriority] = {}
@@ -163,7 +171,16 @@ class TransactionProcessor:
       )
 
   def _execute(self, transaction: Transaction) -> float:
-    return self._handlers[transaction.transaction_type](transaction)
+    assessment = self._risk_analyzer.assess(transaction)
+    self._log_risk(transaction, assessment)
+    if assessment.level == RiskLevel.HIGH:
+      raise RiskBlockedError(
+        f"Operation blocked: risk {assessment.level.name} ({assessment.score} points): "
+        + " ".join(assessment.reasons)
+      )
+    fee = self._handlers[transaction.transaction_type](transaction)
+    self._risk_analyzer.record(transaction)
+    return fee
 
   def _complete(self, transaction: Transaction, fee: float) -> None:
     transaction.complete(fee)
@@ -232,6 +249,32 @@ class TransactionProcessor:
         "from_account_id": transaction.from_account_id,
         "to_account_id": transaction.to_account_id,
         **extra_details,
+      },
+    )
+
+  def _find_account(self, account_id: str) -> BankAccount | None:
+    return self._bank.get_account(account_id) if self._bank.has_account(account_id) else None
+
+  def _log_risk(self, transaction: Transaction, assessment: RiskAssessment) -> None:
+    # LOW is not logged: every ordinary operation would add noise.
+    if assessment.level == RiskLevel.LOW:
+      return
+    account_id, client_id = self._parties(transaction)
+    self._audit_log.log(
+      AuditLevel.CRITICAL if assessment.level == RiskLevel.HIGH else AuditLevel.WARNING,
+      AuditCategory.RISK,
+      transaction.transaction_type.value.lower(),
+      f"Risk {assessment.level.name} ({assessment.score} points): "
+      + " ".join(assessment.reasons),
+      client_id=client_id,
+      account_id=account_id,
+      transaction_id=transaction.transaction_id,
+      details={
+        "risk_level": assessment.level.name,
+        "score": assessment.score,
+        "rules": [signal.rule for signal in assessment.signals],
+        "amount": transaction.amount,
+        "currency": transaction.currency.value,
       },
     )
 
@@ -308,15 +351,9 @@ class TransactionProcessor:
     return round(external_fee + withdrawal_fee, 2)
 
   def _get_account_for(self, account_id: str, action: str) -> BankAccount:
-    """Bank rules for the account that starts the operation: lookup, blocked
-    client, night window (logged as suspicious under this action)."""
-    account = self._bank.get_operable_account(account_id, action)
-    self._bank.ensure_operating_hours(
-      action=action,
-      client_id=account.owner.client_id,
-      account_id=account.account_id,
-    )
-    return account
+    """Bank rules for the account that starts the operation: lookup and
+    blocked client. The night window is now a risk rule, not a ban."""
+    return self._bank.get_operable_account(account_id, action)
 
   @staticmethod
   def _sender_id(transaction: Transaction) -> str:

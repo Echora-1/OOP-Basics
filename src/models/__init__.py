@@ -26,6 +26,7 @@ from .exceptions import (
   AccountFrozenError,
   InsufficientFundsError,
   InvalidOperationError,
+  RiskBlockedError,
   TransientError,
 )
 from .processor import ProcessingFailure, TransactionProcessor
@@ -79,6 +80,7 @@ __all__ = [
   "ProcessingFailure",
   "RiskAnalyzer",
   "RiskAssessment",
+  "RiskBlockedError",
   "RiskConfig",
   "RiskContext",
   "RiskLevel",

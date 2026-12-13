@@ -9,6 +9,8 @@ from src.models import (
   DEFAULT_RATES,
   AccountClosedError,
   AccountFrozenError,
+  AuditCategory,
+  AuditLevel,
   Bank,
   BankAccount,
   Client,
@@ -20,6 +22,7 @@ from src.models import (
   InvestmentAccount,
   PremiumAccount,
   ProcessingFailure,
+  RiskBlockedError,
   SavingsAccount,
   Status,
   Transaction,
@@ -712,7 +715,9 @@ def _make_client(first_name: str, last_name: str, phone: str) -> Client:
 
 def run_bank_tests() -> None:
   clock = _FakeClock(DAY_TIME)
-  bank = Bank("Test Bank", clock=clock)
+  # Risk rules are off here: these tests check other behaviour, and with a
+  # frozen clock the rules would block them. Risk has its own tests.
+  bank = Bank("Test Bank", clock=clock, risk_rules=())
 
   # ------------------------------------------------------------------
   # 4. Bank: clients
@@ -1134,7 +1139,9 @@ def _assert_unchanged(
 
 def run_bank_money_tests() -> None:
   clock = _FakeClock(DAY_TIME)
-  bank = Bank("Money Bank", clock=clock)
+  # Risk rules are off here: these tests check other behaviour, and with a
+  # frozen clock the rules would block them. Risk has its own tests.
+  bank = Bank("Money Bank", clock=clock, risk_rules=())
 
   anna = bank.add_client(_make_client("Anna", "Orlova", "+79000000011"), "1111")
   boris = bank.add_client(_make_client("Boris", "Kuznetsov", "+79000000012"), "2222")
@@ -1358,44 +1365,9 @@ def run_bank_money_tests() -> None:
   )
 
   # ------------------------------------------------------------------
-  # 13. Bank: money operations at night
+  # 13. Bank: money operations at night go through risk analysis
   # ------------------------------------------------------------------
-  _section("Bank: money operations are prohibited between 00:00 and 05:00")
-  clock.current = NIGHT_TIME
-  events_before = len(bank.suspicious_events)
-  _assert_unchanged(
-      InvalidOperationError,
-      lambda: bank.deposit(anna_basic.account_id, 10.0),
-      "bank deposit at night",
-      anna_basic,
-  )
-  _assert_unchanged(
-      InvalidOperationError,
-      lambda: bank.withdraw(anna_basic.account_id, 10.0),
-      "bank withdraw at night",
-      anna_basic,
-  )
-  _assert_unchanged(
-      InvalidOperationError,
-      lambda: bank.transfer(anna_basic.account_id, boris_basic.account_id, 10.0),
-      "bank transfer at night",
-      anna_basic, boris_basic,
-  )
-  night_events = bank.suspicious_events[events_before:]
-  assert [e.action for e in night_events] == ["deposit", "withdraw", "transfer"], (
-      night_events
-  )
-  assert all(
-      e.client_id == anna.client_id
-      and e.account_id == anna_basic.account_id
-      and e.timestamp == NIGHT_TIME
-      for e in night_events
-  ), night_events
-  _info(f"Night money operations logged as suspicious: {len(night_events)}")
-
-  clock.current = datetime(2026, 6, 15, 5, 0)
-  bank.deposit(anna_basic.account_id, 1.0)
-  _info(f"[OK] Deposit allowed at 05:00, balance={anna_basic.balance}")
+  run_night_money_risk_tests()
 
 
 
@@ -1978,7 +1950,9 @@ class _FlakyAccount(BankAccount):
 
 def run_processor_tests() -> None:
   clock = _FakeClock(DAY_TIME)
-  bank = Bank("Processor Bank", clock=clock)
+  # Risk rules are off here: these tests check other behaviour, and with a
+  # frozen clock the rules would block them. Risk has its own tests.
+  bank = Bank("Processor Bank", clock=clock, risk_rules=())
 
   dana = bank.add_client(_make_client("Dana", "Smirnova", "+79000000021"), "4444")
   egor = bank.add_client(_make_client("Egor", "Popov", "+79000000022"), "5555")
@@ -2225,23 +2199,105 @@ def run_processor_tests() -> None:
   bank.unfreeze_account(premium.account_id)
   _info(f"[OK] {frozen_target}")
 
-  _section("Processor: queued transactions are rejected at night")
-  clock.current = datetime(2026, 6, 16, 3, 0)
-  events_before = len(bank.suspicious_events)
-  night_deposit = bank.schedule(
-      Transaction("deposit", 1, "USD", to_account_id=usd.account_id, clock=clock)
+  run_queued_night_risk_tests()
+
+
+def _risk_events(bank: Bank) -> list:
+  return bank.audit_log.filter(category=AuditCategory.RISK)
+
+
+def run_night_money_risk_tests() -> None:
+  # Variant A: the night ban for money operations is replaced by a risk rule.
+  # Night alone is MEDIUM (allowed, logged); night plus another signal is HIGH
+  # (blocked). This bank keeps the default risk rules.
+  _section("Bank: night money operations are allowed but flagged as risky")
+  clock = _FakeClock(datetime(2026, 5, 15, 12, 0))
+  bank = Bank("Night Bank", clock=clock)
+  nina = bank.add_client(_make_client("Nina", "Belova", "+79000000031"), "6666")
+  old_account = bank.open_account(BankAccount(owner=nina, balance=100.0))
+  old_target = bank.open_account(BankAccount(owner=nina, balance=0.0))
+  clock.current = datetime(2026, 6, 14, 12, 0)
+  new_target = bank.open_account(BankAccount(owner=nina, balance=0.0))
+
+  clock.current = NIGHT_TIME
+  security_before = len(bank.suspicious_events)
+  bank.deposit(old_account.account_id, 10.0)
+  bank.withdraw(old_account.account_id, 5.0)
+  bank.transfer(old_account.account_id, old_target.account_id, 5.0)
+  assert (old_account.balance, old_target.balance) == (100.0, 5.0)
+
+  risk_events = _risk_events(bank)
+  assert [e.action for e in risk_events] == ["deposit", "withdrawal", "transfer"], risk_events
+  assert all(
+    e.level == AuditLevel.WARNING
+    and e.details["risk_level"] == "MEDIUM"
+    and e.details["rules"] == ["night_time"]
+    and e.client_id == nina.client_id
+    and e.timestamp == NIGHT_TIME
+    for e in risk_events
+  ), risk_events
+  # Risk events are not "suspicious_events": that view keeps SECURITY only.
+  assert len(bank.suspicious_events) == security_before
+  _info(f"[OK] Night operations allowed, flagged MEDIUM: {len(risk_events)}")
+
+  _section("Bank: night transfer to a new account is blocked as HIGH risk")
+  _assert_unchanged(
+    RiskBlockedError,
+    lambda: bank.transfer(old_account.account_id, new_target.account_id, 5.0),
+    "night transfer to an account opened 15 hours ago",
+    old_account, new_target,
   )
-  assert bank.process_scheduled() == [night_deposit]
-  assert night_deposit.status == TransactionStatus.REJECTED
-  assert [e.action for e in bank.suspicious_events[events_before:]] == ["deposit"]
-  clock.current = DAY_TIME
+  blocked = _risk_events(bank)[-1]
+  assert blocked.level == AuditLevel.CRITICAL
+  assert blocked.details["risk_level"] == "HIGH"
+  assert blocked.details["rules"] == ["new_account_transfer", "night_time"]
+  failure = bank.processing_failures[-1]
+  assert failure.error_type == "RiskBlockedError" and failure.will_retry is False
+  assert failure.message.startswith("Operation blocked: risk HIGH (80 points)"), failure.message
+  _info(f"[OK] Logged: {failure.message}")
+
+  _section("Bank: at 05:00 operations are not flagged as night")
+  clock.current = datetime(2026, 6, 15, 5, 0)
+  events_before = len(_risk_events(bank))
+  bank.deposit(old_account.account_id, 1.0)
+  assert len(_risk_events(bank)) == events_before
+  _info(f"[OK] Deposit at 05:00 without risk event, balance={old_account.balance}")
+
+
+def run_queued_night_risk_tests() -> None:
+  _section("Processor: queued night operations go through risk analysis")
+  clock = _FakeClock(datetime(2026, 5, 15, 12, 0))
+  bank = Bank("Queue Night Bank", clock=clock)
+  oleg = bank.add_client(_make_client("Oleg", "Gromov", "+79000000032"), "7777")
+  source = bank.open_account(BankAccount(owner=oleg, balance=100.0))
+  clock.current = datetime(2026, 6, 15, 12, 0)
+  new_target = bank.open_account(BankAccount(owner=oleg, balance=0.0))
+
+  clock.current = datetime(2026, 6, 16, 3, 0)
+  night_deposit = bank.schedule(
+    Transaction("deposit", 1, "USD", to_account_id=source.account_id, clock=clock)
+  )
+  night_transfer = bank.schedule(
+    Transaction(
+      "transfer", 10, "USD", source.account_id, new_target.account_id, clock=clock
+    )
+  )
+  assert bank.process_scheduled() == [night_deposit, night_transfer]
+  assert night_deposit.status == TransactionStatus.COMPLETED
+  assert night_transfer.status == TransactionStatus.REJECTED
+  assert (source.balance, new_target.balance) == (101.0, 0.0)
+  assert [e.details["risk_level"] for e in _risk_events(bank)] == ["MEDIUM", "HIGH"]
+  assert [f.error_type for f in bank.processing_failures] == ["RiskBlockedError"]
   _info(f"[OK] {night_deposit}")
+  _info(f"[OK] {night_transfer}")
 
 
 def run_ten_transactions_scenario() -> None:
   # Assignment scenario: create 10 transactions, put them into the queue, execute.
   clock = _FakeClock(DAY_TIME)
-  bank = Bank("Scenario Bank", clock=clock)
+  # Risk rules are off here: these tests check other behaviour, and with a
+  # frozen clock the rules would block them. Risk has its own tests.
+  bank = Bank("Scenario Bank", clock=clock, risk_rules=())
 
   ivan = bank.add_client(_make_client("Ivan", "Petrov", "+79000000031"), "6666")
   maria = bank.add_client(_make_client("Maria", "Ivanova", "+79000000032"), "7777")

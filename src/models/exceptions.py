@@ -16,3 +16,7 @@ class InsufficientFundsError(Exception):
 
 class TransientError(Exception):
   pass
+
+
+class RiskBlockedError(InvalidOperationError):
+  pass

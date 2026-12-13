@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import ClassVar, TypeVar
@@ -23,6 +23,7 @@ from .enums import (
 )
 from .exceptions import InvalidOperationError
 from .processor import ProcessingFailure, TransactionProcessor
+from .risk import RiskAnalyzer, RiskConfig, RiskRule
 from .transaction import Transaction
 from .transaction_queue import TransactionQueue
 from .validators import _coerce_enum, _ensure_instance, _normalize_non_empty_str, _normalize_pin
@@ -71,6 +72,8 @@ class Bank:
     clock: Callable[[], datetime] = datetime.now,
     converter: CurrencyConverter | None = None,
     audit_log: AuditLog | None = None,
+    risk_config: RiskConfig | None = None,
+    risk_rules: Sequence[RiskRule] | None = None,
   ) -> None:
     self.name = _normalize_non_empty_str(name, "name")
     self._clock = clock
@@ -84,12 +87,23 @@ class Bank:
       if audit_log is None
       else _ensure_instance(audit_log, AuditLog, "audit_log")
     )
+    normalized_converter = CurrencyConverter() if converter is None else converter
+    # _accounts.get returns None for an unknown id (e.g. an external account),
+    # which is what the analyzer expects from account_lookup.
+    risk_analyzer = RiskAnalyzer(
+      normalized_converter,
+      config=risk_config,
+      rules=risk_rules,
+      clock=clock,
+      account_lookup=self._accounts.get,
+    )
     self._processor = TransactionProcessor(
       self,
-      CurrencyConverter() if converter is None else converter,
+      normalized_converter,
       TransactionQueue(clock=clock),
       clock=clock,
       audit_log=self._audit_log,
+      risk_analyzer=risk_analyzer,
     )
 
   @property
