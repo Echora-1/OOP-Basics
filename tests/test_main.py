@@ -119,7 +119,7 @@ def run_client_tests() -> tuple[Client, Client]:
   assert owner.full_name == "Ivanov Ivan Petrovich"
   assert owner.email == "ivan.ivanov@example.com"
   assert owner.status == ClientStatus.ACTIVE
-  assert owner.account_ids == []
+  assert owner.account_ids == ()
   assert owner.age >= 30
   _info(f"Created client: {owner} (age={owner.age})")
 
@@ -781,9 +781,9 @@ def run_bank_tests() -> None:
           currency=Currency.USD,
       )
   )
-  assert alice.account_ids == [alice_savings.account_id, alice_rub.account_id]
-  assert boris.account_ids == [boris_premium.account_id, boris_basic.account_id]
-  assert clara.account_ids == [clara_basic.account_id, clara_investment.account_id]
+  assert alice.account_ids == (alice_savings.account_id, alice_rub.account_id)
+  assert boris.account_ids == (boris_premium.account_id, boris_basic.account_id)
+  assert clara.account_ids == (clara_basic.account_id, clara_investment.account_id)
   assert bank.get_account(alice_savings.account_id) is alice_savings
   _info(f"Opened accounts: alice={len(alice.account_ids)}, "
         f"boris={len(boris.account_ids)}, clara={len(clara.account_ids)}")
@@ -1490,21 +1490,23 @@ def run_transaction_tests() -> None:
   # 15. Transaction: status transitions
   # ------------------------------------------------------------------
   _section("Transaction: allowed transitions")
+  # _complete/_fail are protected: only the processor calls them in the code.
+  # These unit tests check the state machine itself, so they call them directly.
   processed_time = datetime(2026, 6, 15, 12, 5)
   clock.current = processed_time
 
-  transfer.complete(fee=1.5)
+  transfer._complete(fee=1.5)
   assert transfer.status == TransactionStatus.COMPLETED
   assert transfer.fee == 1.5 and transfer.failure_reason is None
   assert transfer.processed_at == processed_time
   assert transfer.created_at == DAY_TIME
   _info(f"[OK] complete: {transfer}")
 
-  deposit.complete()
+  deposit._complete()
   assert deposit.status == TransactionStatus.COMPLETED and deposit.fee == 0.0
   _info(f"[OK] complete without fee: {deposit}")
 
-  withdrawal.fail("  Insufficient funds ")
+  withdrawal._fail("  Insufficient funds ")
   assert withdrawal.status == TransactionStatus.REJECTED
   assert withdrawal.failure_reason == "Insufficient funds"
   assert withdrawal.processed_at == processed_time and withdrawal.fee == 0.0
@@ -1520,13 +1522,13 @@ def run_transaction_tests() -> None:
   for bad_fee in [-1.0, math.inf, math.nan, True, "1"]:
     _assert_raises(
         InvalidOperationError,
-        lambda v=bad_fee: pending.complete(fee=v),
+        lambda v=bad_fee: pending._complete(fee=v),
         f"complete fee={bad_fee!r}",
     )
   for bad_reason in ["", "   ", None, 42]:
     _assert_raises(
         InvalidOperationError,
-        lambda v=bad_reason: pending.fail(v),
+        lambda v=bad_reason: pending._fail(v),
         f"fail reason={bad_reason!r}",
     )
   assert _transaction_state(pending) == (TransactionStatus.PENDING, 0.0, None, None)
@@ -1536,8 +1538,8 @@ def run_transaction_tests() -> None:
   for final_tx in (transfer, withdrawal, external):
     before = _transaction_state(final_tx)
     for action_name, action in [
-        ("complete", lambda tx=final_tx: tx.complete(fee=2.0)),
-        ("fail", lambda tx=final_tx: tx.fail("late failure")),
+        ("complete", lambda tx=final_tx: tx._complete(fee=2.0)),
+        ("fail", lambda tx=final_tx: tx._fail("late failure")),
         ("cancel", lambda tx=final_tx: tx.cancel()),
     ]:
       _assert_raises(
@@ -1842,7 +1844,7 @@ def run_queue_tests() -> None:
 
   completed_outside = _queued_tx(clock)
   queue.add(completed_outside, "LOW")
-  completed_outside.complete()
+  completed_outside._complete()
   _assert_raises(
       InvalidOperationError,
       lambda: queue.cancel(completed_outside.transaction_id),
@@ -1870,10 +1872,12 @@ def run_queue_tests() -> None:
 
   for final_action in ("complete", "fail", "cancel"):
     final_tx = _queued_tx(clock)
-    if final_action == "fail":
-      final_tx.fail("rejected")
+    if final_action == "complete":
+      final_tx._complete()
+    elif final_action == "fail":
+      final_tx._fail("rejected")
     else:
-      getattr(final_tx, final_action)()
+      final_tx.cancel()
     _assert_raises(
         InvalidOperationError,
         lambda tx=final_tx: queue.add(tx),
@@ -2231,7 +2235,7 @@ def run_night_money_risk_tests() -> None:
   assert all(
     e.level == AuditLevel.WARNING
     and e.details["risk_level"] == "MEDIUM"
-    and e.details["rules"] == ["night_time"]
+    and e.details["rules"] == ("night_time",)
     and e.client_id == nina.client_id
     and e.timestamp == NIGHT_TIME
     for e in risk_events
@@ -2250,7 +2254,7 @@ def run_night_money_risk_tests() -> None:
   blocked = _risk_events(bank)[-1]
   assert blocked.level == AuditLevel.CRITICAL
   assert blocked.details["risk_level"] == "HIGH"
-  assert blocked.details["rules"] == ["new_account_transfer", "night_time"]
+  assert blocked.details["rules"] == ("new_account_transfer", "night_time")
   failure = bank.processing_failures[-1]
   assert failure.error_type == "RiskBlockedError" and failure.will_retry is False
   assert failure.message.startswith("Operation blocked: risk HIGH (80 points)"), failure.message

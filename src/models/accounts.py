@@ -17,10 +17,20 @@ class AbstractAccount(ABC):
   def __init__(
     self, account_id: str, owner: Client, balance: float = 0.0, status: Status = Status.ACTIVE
   ) -> None:
-    self.account_id = account_id
-    self.owner = owner
+    self._account_id = account_id
+    self._owner = owner
     self._balance = balance
     self._status = status
+
+  # Set once: a new owner would bypass the blocked-client check, a new id would
+  # no longer match the bank's records.
+  @property
+  def account_id(self) -> str:
+    return self._account_id
+
+  @property
+  def owner(self) -> Client:
+    return self._owner
 
   @property
   def status(self) -> Status:

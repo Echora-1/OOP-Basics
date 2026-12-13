@@ -135,14 +135,16 @@ class Transaction:
           f"{self._status.value}; only PENDING transactions can change status."
       )
 
-  def complete(self, fee: float = 0.0) -> None:
+  # complete/fail are for the processor only: marking a transaction COMPLETED
+  # from outside would produce a receipt without any money moved.
+  def _complete(self, fee: float = 0.0) -> None:
     self._ensure_pending("complete")
     normalized_fee = _coerce_finite_number(fee, "fee")
     self._fee = normalized_fee
     self._status = TransactionStatus.COMPLETED
     self._processed_at = self._clock()
 
-  def fail(self, reason: str) -> None:
+  def _fail(self, reason: str) -> None:
     self._ensure_pending("fail")
     normalized_reason = _normalize_non_empty_str(reason, "reason")
     self._status = TransactionStatus.REJECTED

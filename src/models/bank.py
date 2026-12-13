@@ -9,7 +9,7 @@ from .accounts import (
   PremiumAccount,
   SavingsAccount,
 )
-from .audit import AuditEvent, AuditLog
+from .audit import AuditEvent, AuditLog, AuditLogView
 from .client import Client
 from .currency import CurrencyConverter
 from .enums import (
@@ -107,8 +107,9 @@ class Bank:
     )
 
   @property
-  def audit_log(self) -> AuditLog:
-    return self._audit_log
+  def audit_log(self) -> AuditLogView:
+    # Read-only: writing is reserved for the bank and its processor.
+    return AuditLogView(self._audit_log)
 
   @property
   def suspicious_events(self) -> list[SuspiciousActivity]:
@@ -204,8 +205,7 @@ class Bank:
       raise InvalidOperationError(f"Cannot open account for blocked client '{client.client_id}'.")
 
     self._accounts[account.account_id] = account
-    if account.account_id not in client.account_ids:
-      client.account_ids.append(account.account_id)
+    client._add_account_id(account.account_id)
     account._mark_managed(self._clock())
     return account
 
@@ -388,7 +388,7 @@ class Bank:
     self._failed_login_attempts[cid] = attempts
 
     if attempts >= self.MAX_FAILED_ATTEMPTS:
-      client.status = ClientStatus.BLOCKED
+      client._set_status(ClientStatus.BLOCKED)
       self._flag_suspicious(
         action="authenticate_client",
         reason="Client blocked after max failed PIN attempts.",

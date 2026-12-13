@@ -17,6 +17,25 @@ from .validators import (
 )
 
 
+def _freeze(value: Any) -> Any:
+  """Make nested details read-only: lists become tuples, dicts read-only
+  mappings. MappingProxyType alone protects only the top level."""
+  if isinstance(value, Mapping):
+    return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+  if isinstance(value, (list, tuple)):
+    return tuple(_freeze(item) for item in value)
+  return value
+
+
+def _thaw(value: Any) -> Any:
+  """Back to plain dicts and lists for JSON."""
+  if isinstance(value, Mapping):
+    return {key: _thaw(item) for key, item in value.items()}
+  if isinstance(value, tuple):
+    return [_thaw(item) for item in value]
+  return value
+
+
 @dataclass(frozen=True)
 class AuditEvent:
   timestamp: datetime
@@ -42,7 +61,7 @@ class AuditEvent:
       "client_id": _ensure_optional_str(self.client_id, "client_id"),
       "account_id": _ensure_optional_str(self.account_id, "account_id"),
       "transaction_id": _ensure_optional_str(self.transaction_id, "transaction_id"),
-      "details": MappingProxyType(self._validate_details(self.details)),
+      "details": _freeze(self._validate_details(self.details)),
     }
     for name, value in normalized.items():
       object.__setattr__(self, name, value)
@@ -70,7 +89,7 @@ class AuditEvent:
       "client_id": self.client_id,
       "account_id": self.account_id,
       "transaction_id": self.transaction_id,
-      "details": dict(self.details),
+      "details": _thaw(self.details),
     }
 
   @classmethod
@@ -215,3 +234,15 @@ class AuditLog:
       and (since is None or event.timestamp >= since)
       and (until is None or event.timestamp <= until)
     ]
+
+
+class AuditLogView:
+  """Read-only access to an AuditLog. The bank and the processor write to the
+  log itself; everyone else gets this view, so events cannot be forged."""
+
+  def __init__(self, log: AuditLog) -> None:
+    self._log = log
+
+  def filter(self, **filters: Any) -> list[AuditEvent]:
+    """Same filters as AuditLog.filter."""
+    return self._log.filter(**filters)

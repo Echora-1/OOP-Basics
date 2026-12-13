@@ -183,7 +183,7 @@ class TransactionProcessor:
     return fee
 
   def _complete(self, transaction: Transaction, fee: float) -> None:
-    transaction.complete(fee)
+    transaction._complete(fee)
     self._forget(transaction.transaction_id)
     self._log_transaction_event(
       transaction,
@@ -195,7 +195,7 @@ class TransactionProcessor:
 
   def _reject(self, transaction: Transaction, exc: Exception, attempt: int) -> None:
     self._log_failure(transaction, exc, attempt, will_retry=False)
-    transaction.fail(str(exc) or type(exc).__name__)
+    transaction._fail(str(exc) or type(exc).__name__)
     self._forget(transaction.transaction_id)
 
   def _retry_later(

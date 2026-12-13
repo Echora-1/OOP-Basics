@@ -6,7 +6,7 @@ from .accounts import (
   PremiumAccount,
   SavingsAccount,
 )
-from .audit import AuditEvent, AuditLog, AuditSink, JsonlFileSink, MemorySink
+from .audit import AuditEvent, AuditLog, AuditLogView, AuditSink, JsonlFileSink, MemorySink
 from .bank import Bank, SuspiciousActivity
 from .client import Client
 from .currency import DEFAULT_RATES, CurrencyConverter
@@ -60,6 +60,7 @@ __all__ = [
   "AuditEvent",
   "AuditLevel",
   "AuditLog",
+  "AuditLogView",
   "AuditSink",
   "Bank",
   "BankAccount",
