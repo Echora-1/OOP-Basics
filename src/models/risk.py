@@ -6,7 +6,7 @@ from typing import Protocol, runtime_checkable
 
 from .accounts import BankAccount
 from .currency import CurrencyConverter
-from .enums import RiskLevel
+from .enums import RiskLevel, TransactionType
 from .exceptions import InvalidOperationError
 from .transaction import Transaction
 from .validators import (
@@ -16,7 +16,6 @@ from .validators import (
   _normalize_datetime,
   _normalize_non_empty_str,
 )
-
 
 def _coerce_int(value: object, field_name: str, *, minimum: int) -> int:
   # Only real ints: 2.7 operations or hour 4.9 must not be silently truncated.
@@ -136,9 +135,7 @@ class RiskAssessment:
   @staticmethod
   def _normalize_signals(signals: object) -> tuple[RiskSignal, ...]:
     if not isinstance(signals, tuple):
-      raise InvalidOperationError(
-        f"Invalid signals: expected tuple, got {type(signals).__name__}."
-      )
+      raise InvalidOperationError(f"Invalid signals: expected tuple, got {type(signals).__name__}.")
     if not all(isinstance(signal, RiskSignal) for signal in signals):
       raise InvalidOperationError("Invalid signals: every item must be a RiskSignal.")
     return signals
@@ -209,7 +206,7 @@ class RiskAnalyzer:
     converter: CurrencyConverter,
     *,
     config: RiskConfig | None = None,
-    rules: Sequence[RiskRule] = (),
+    rules: Sequence[RiskRule] | None = None,
     clock: Callable[[], datetime] = datetime.now,
     account_lookup: Callable[[str], BankAccount | None] = lambda _account_id: None,
   ) -> None:
@@ -217,7 +214,7 @@ class RiskAnalyzer:
     self._config = (
       RiskConfig() if config is None else _ensure_instance(config, RiskConfig, "config")
     )
-    self._rules = self._normalize_rules(rules)
+    self._rules = DEFAULT_RULES if rules is None else self._normalize_rules(rules)
     self._clock = clock
     self._account_lookup = account_lookup
     # Completed operation times per client (or per account when the owner is
@@ -245,9 +242,7 @@ class RiskAnalyzer:
     now = self._clock()
     key = self._history_key(transaction)
     receiver = (
-      None
-      if transaction.to_account_id is None
-      else self._account_lookup(transaction.to_account_id)
+      None if transaction.to_account_id is None else self._account_lookup(transaction.to_account_id)
     )
     context = RiskContext(
       now=now,
@@ -300,3 +295,91 @@ class RiskAnalyzer:
       history.popleft()
     if not history:
       del self._history[key]
+
+
+def _make_signal(code: str, context: RiskContext, reason: str) -> RiskSignal:
+  return RiskSignal(rule=code, points=context.config.signal_points, reason=reason)
+
+
+def _describe_age(age: timedelta) -> str:
+  if age.days >= 1:
+    return f"{age.days} day(s) ago"
+  hours = age.seconds // 3600
+  return f"{hours} hour(s) ago" if hours >= 1 else "less than an hour ago"
+
+
+class LargeAmountRule:
+  code = "large_amount"
+
+  def evaluate(self, transaction: Transaction, context: RiskContext) -> RiskSignal | None:
+    threshold = context.config.large_amount_threshold
+    if context.amount_in_base < threshold:
+      return None
+    return _make_signal(
+      self.code,
+      context,
+      f"Large amount: {context.amount_in_base} in base currency (threshold {threshold}).",
+    )
+
+
+class HighFrequencyRule:
+  code = "high_frequency"
+
+  def evaluate(self, transaction: Transaction, context: RiskContext) -> RiskSignal | None:
+    # recent_operations holds completed operations only; the current one is not
+    # there yet, so reaching the limit means this operation goes over it.
+    recent_count = len(context.recent_operations)
+    limit = context.config.frequency_max_operations
+    if recent_count < limit:
+      return None
+    return _make_signal(
+      self.code,
+      context,
+      f"High frequency: {recent_count} operations in the last "
+      f"{context.config.frequency_window} (limit {limit}).",
+    )
+
+
+class NewAccountTransferRule:
+  code = "new_account_transfer"
+
+  def evaluate(self, transaction: Transaction, context: RiskContext) -> RiskSignal | None:
+    # Only transfers: for a deposit the receiver is the client's own account.
+    receiver = context.receiver
+    if (
+      transaction.transaction_type != TransactionType.TRANSFER
+      or receiver is None
+      or receiver.opened_at is None
+    ):
+      return None
+    age = context.now - receiver.opened_at
+    if age >= context.config.new_account_max_age:
+      return None
+    return _make_signal(
+      self.code,
+      context,
+      f"Transfer to account '{receiver.account_id}' opened {_describe_age(age)}.",
+    )
+
+
+class NightTimeRule:
+  code = "night_time"
+
+  def evaluate(self, transaction: Transaction, context: RiskContext) -> RiskSignal | None:
+    start = context.config.night_start_hour
+    end = context.config.night_end_hour
+    if not start <= context.now.hour < end:
+      return None
+    return _make_signal(
+      self.code,
+      context,
+      f"Night operation at {context.now:%H:%M} (night window {start:02d}:00-{end:02d}:00).",
+    )
+
+
+DEFAULT_RULES: tuple[RiskRule, ...] = (
+  LargeAmountRule(),
+  HighFrequencyRule(),
+  NewAccountTransferRule(),
+  NightTimeRule(),
+)
