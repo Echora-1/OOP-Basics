@@ -88,6 +88,7 @@ class Bank:
       else _ensure_instance(audit_log, AuditLog, "audit_log")
     )
     normalized_converter = CurrencyConverter() if converter is None else converter
+    self._converter = normalized_converter
     # _accounts.get returns None for an unknown id (e.g. an external account),
     # which is what the analyzer expects from account_lookup.
     risk_analyzer = RiskAnalyzer(
@@ -248,30 +249,32 @@ class Bank:
     return account
 
   def deposit(self, account_id: str, amount: float) -> BankAccount:
-    account = self.get_account(account_id)
+    normalized_account_id = _normalize_non_empty_str(account_id, "account_id")
+
     self._processor.process(
       Transaction(
         TransactionType.DEPOSIT,
         amount,
-        account.currency,
-        to_account_id=account.account_id,
+        self._currency_for(normalized_account_id),
+        to_account_id=normalized_account_id,
         clock=self._clock,
       )
     )
-    return account
+    return self.get_account(normalized_account_id)
 
   def withdraw(self, account_id: str, amount: float) -> BankAccount:
-    account = self.get_account(account_id)
+    normalized_account_id = _normalize_non_empty_str(account_id, "account_id")
+
     self._processor.process(
       Transaction(
         TransactionType.WITHDRAWAL,
         amount,
-        account.currency,
-        from_account_id=account.account_id,
+        self._currency_for(normalized_account_id),
+        from_account_id=normalized_account_id,
         clock=self._clock,
       )
     )
-    return account
+    return self.get_account(normalized_account_id)
 
   def transfer(
     self,
@@ -279,18 +282,20 @@ class Bank:
     to_account_id: str,
     amount: float,
   ) -> tuple[BankAccount, BankAccount]:
-    from_account = self.get_account(from_account_id)
-    to_account = self.get_account(to_account_id)
+    normalized_from_account_id = _normalize_non_empty_str(from_account_id, "from_account_id")
+    normalized_to_account_id = _normalize_non_empty_str(to_account_id, "to_account_id")
     self._processor.process(
       Transaction(
         TransactionType.TRANSFER,
         amount,
-        from_account.currency,
-        from_account.account_id,
-        to_account.account_id,
+        self._currency_for(normalized_from_account_id),
+        from_account_id=normalized_from_account_id,
+        to_account_id=normalized_to_account_id,
         clock=self._clock,
       )
     )
+    from_account = self.get_account(normalized_from_account_id)
+    to_account = self.get_account(normalized_to_account_id)
     return from_account, to_account
 
   def external_transfer(
@@ -299,14 +304,18 @@ class Bank:
     external_account_id: str,
     amount: float,
   ) -> Transaction:
-    from_account = self.get_account(from_account_id)
+    normalized_from_account_id = _normalize_non_empty_str(from_account_id, "from_account_id")
+    normalized_external_account_id = _normalize_non_empty_str(
+      external_account_id, "external_account_id"
+    )
+
     return self._processor.process(
       Transaction(
         TransactionType.EXTERNAL_TRANSFER,
         amount,
-        from_account.currency,
-        from_account.account_id,
-        external_account_id,
+        self._currency_for(normalized_from_account_id),
+        normalized_from_account_id,
+        normalized_external_account_id,
         clock=self._clock,
       )
     )
@@ -420,6 +429,12 @@ class Bank:
       return resolved
 
     raise InvalidOperationError("account_type must be a BankAccount subclass, a str, or None.")
+
+  def _currency_for(self, account_id: str) -> Currency:
+    # Unknown account: the transaction is still created so the processor
+    # rejects and logs it; its currency does not matter, use the base one.
+    account = self._accounts.get(account_id)
+    return self._converter.base_currency if account is None else account.currency
 
   def search_accounts(
     self,
