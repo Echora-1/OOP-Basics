@@ -2,7 +2,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import ClassVar, TypeVar
+from typing import ClassVar, NamedTuple, TypeVar
 
 from .accounts import (
   BankAccount,
@@ -20,6 +20,7 @@ from .enums import (
   Currency,
   Status,
   TransactionPriority,
+  TransactionStatus,
   TransactionType,
 )
 from .exceptions import InvalidOperationError
@@ -30,6 +31,11 @@ from .transaction_queue import TransactionQueue
 from .validators import _coerce_enum, _ensure_instance, _normalize_non_empty_str, _normalize_pin
 
 AccountT = TypeVar("AccountT", bound=BankAccount)
+
+
+class BalancePoint(NamedTuple):
+  timestamp: datetime
+  balance: float
 
 
 @dataclass(frozen=True)
@@ -86,6 +92,10 @@ class Bank:
     # The audit log files a transfer under the sender only, so it cannot
     # answer "what reached this account"; the registry can.
     self._transactions: dict[str, Transaction] = {}
+    # Balance after every change, per account. It cannot be rebuilt from the
+    # transactions: they do not keep the amount after conversion, and
+    # interest changes the balance without a transaction.
+    self._balance_history: dict[str, list[BalancePoint]] = {}
     # One log for the whole bank: the processor writes to the same instance.
     self._audit_log = (
       AuditLog(clock=clock)
@@ -116,6 +126,11 @@ class Bank:
   def audit_log(self) -> AuditLogView:
     # Read-only: writing is reserved for the bank and its processor.
     return AuditLogView(self._audit_log)
+
+  @property
+  def converter(self) -> CurrencyConverter:
+    # Safe to share: the converter has no setters and returns copies of its rates.
+    return self._converter
 
   @property
   def transactions(self) -> tuple[Transaction, ...]:
@@ -218,6 +233,7 @@ class Bank:
     self._accounts[account.account_id] = account
     client._add_account_id(account.account_id)
     account._mark_managed(self._clock())
+    self._record_balance(account.account_id, self._clock())
     return account
 
   def close_account(self, account_id: str) -> BankAccount:
@@ -345,12 +361,34 @@ class Bank:
     self._processor.cancel(transaction_id)
 
   def process_scheduled(self) -> list[Transaction]:
-    return self._processor.process_scheduled()
+    finished = self._processor.process_scheduled()
+    for transaction in finished:
+      self._record_transaction_balances(transaction)
+    return finished
 
   def _process(self, transaction: Transaction) -> Transaction:
     # Registered before processing: a rejected transaction is history too.
     self._transactions[transaction.transaction_id] = transaction
-    return self._processor.process(transaction)
+    self._processor.process(transaction)
+    self._record_transaction_balances(transaction)
+    return transaction
+
+  def get_balance_history(self, account_id: str) -> list[BalancePoint]:
+    """Balance of the account after opening and after every change, oldest first."""
+    account = self.get_account(_normalize_non_empty_str(account_id, "account_id"))
+    return list(self._balance_history.get(account.account_id, ()))
+
+  def _record_transaction_balances(self, transaction: Transaction) -> None:
+    if transaction.status != TransactionStatus.COMPLETED or transaction.processed_at is None:
+      return
+    for account_id in (transaction.from_account_id, transaction.to_account_id):
+      # The receiver of an external transfer is not in this bank.
+      if account_id is not None and account_id in self._accounts:
+        self._record_balance(account_id, transaction.processed_at)
+
+  def _record_balance(self, account_id: str, timestamp: datetime) -> None:
+    balance = self._accounts[account_id].balance
+    self._balance_history.setdefault(account_id, []).append(BalancePoint(timestamp, balance))
 
   def _ensure_not_registered_elsewhere(self, transaction: Transaction) -> None:
     _ensure_instance(transaction, Transaction, "transaction")
@@ -421,7 +459,9 @@ class Bank:
 
   def apply_monthly_interest(self, account_id: str) -> float:
     account = self._get_savings_account(account_id, "apply_monthly_interest")
-    return account._apply_monthly_interest()
+    interest = account._apply_monthly_interest()
+    self._record_balance(account.account_id, self._clock())
+    return interest
 
   def authenticate_client(self, client_id: str, pin: str) -> Client:
     client = self.get_client(client_id)
