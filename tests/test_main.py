@@ -689,6 +689,11 @@ def run_tests() -> None:
   run_processor_tests()
   run_ten_transactions_scenario()
 
+  # Imported here: tests.test_audit_risk imports helpers from this module.
+  from tests.test_audit_risk import run_audit_risk_tests
+
+  run_audit_risk_tests()
+
   print(_colorize("\nAll checks passed!", "green", "bold"))
 
 
