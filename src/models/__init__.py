@@ -30,6 +30,13 @@ from .exceptions import (
   TransientError,
 )
 from .processor import ProcessingFailure, TransactionProcessor
+from .reports import (
+  AuditReader,
+  AuditReporter,
+  ClientRiskProfile,
+  ErrorStatistics,
+  SuspiciousOperation,
+)
 from .risk import (
   DEFAULT_RULES,
   HighFrequencyRule,
@@ -61,13 +68,17 @@ __all__ = [
   "AuditLevel",
   "AuditLog",
   "AuditLogView",
+  "AuditReader",
+  "AuditReporter",
   "AuditSink",
   "Bank",
   "BankAccount",
   "Client",
+  "ClientRiskProfile",
   "ClientStatus",
   "Currency",
   "CurrencyConverter",
+  "ErrorStatistics",
   "HighFrequencyRule",
   "InsufficientFundsError",
   "InvalidOperationError",
@@ -90,6 +101,7 @@ __all__ = [
   "SavingsAccount",
   "Status",
   "SuspiciousActivity",
+  "SuspiciousOperation",
   "Transaction",
   "TransactionPriority",
   "TransactionProcessor",
