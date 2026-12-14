@@ -5,3 +5,5 @@ venv/
 .env
 .DS_Store
 .zed/
+reports_out/
+*.egg-info/

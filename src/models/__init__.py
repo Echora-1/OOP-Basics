@@ -7,7 +7,7 @@ from .accounts import (
   SavingsAccount,
 )
 from .audit import AuditEvent, AuditLog, AuditLogView, AuditSink, JsonlFileSink, MemorySink
-from .bank import Bank, SuspiciousActivity
+from .bank import BalancePoint, Bank, SuspiciousActivity
 from .client import Client
 from .currency import DEFAULT_RATES, CurrencyConverter
 from .enums import (
@@ -71,6 +71,7 @@ __all__ = [
   "AuditReader",
   "AuditReporter",
   "AuditSink",
+  "BalancePoint",
   "Bank",
   "BankAccount",
   "Client",

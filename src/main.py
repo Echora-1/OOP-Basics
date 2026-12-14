@@ -7,6 +7,7 @@
 from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from .models import (
   AccountClosedError,
@@ -29,6 +30,7 @@ from .models import (
   TransactionStatus,
   TransactionType,
 )
+from .reports import ReportBuilder
 
 # Ошибки, которые банк возвращает клиенту.
 BANK_ERRORS = (
@@ -46,6 +48,7 @@ QUEUE_MORNING = datetime(2026, 12, 10, 10, 0)
 # Шаг между операциями: 5 операций одного клиента за 10 минут — уже риск.
 STEP = timedelta(minutes=3)
 REPORT_CURRENCY = Currency.USD
+OUTPUT_DIR = Path("reports_out")
 
 # (id, имя, фамилия, дата рождения, телефон, PIN)
 CLIENTS = [
@@ -369,6 +372,20 @@ def show_reports(bank: Bank, reporter: AuditReporter, converter: CurrencyConvert
   print(f"Итого: {money(bank.get_total_balance_in(REPORT_CURRENCY), REPORT_CURRENCY)}")
 
 
+def export_reports(bank: Bank, clock: DemoClock, client_ids: list[str]) -> None:
+  section(f"9. ЭКСПОРТ ОТЧЁТОВ в {OUTPUT_DIR}/")
+  builder = ReportBuilder(bank, currency=REPORT_CURRENCY, clock=clock)
+  reports = [builder.bank_report(), builder.risk_report()]
+  reports += [builder.client_report(client_id) for client_id in client_ids]
+
+  for report in reports:
+    name = report.KIND if report.KIND != "client" else f"client_{report.client_id}"
+    print(builder.export_to_json(report, OUTPUT_DIR / f"{name}.json"))
+    print(builder.export_to_csv(report, OUTPUT_DIR / f"{name}.csv"))
+  for path in builder.save_charts(OUTPUT_DIR / "charts", reports):
+    print(path)
+
+
 def main() -> None:
   clock = DemoClock(OPENING_DAY)
   # Свой конвертер, чтобы считать оборот в одной валюте.
@@ -386,6 +403,7 @@ def main() -> None:
   show_client(bank, reporter, "C02")
   show_client(bank, reporter, "C03")
   show_reports(bank, reporter, converter)
+  export_reports(bank, clock, ["C02", "C03"])
 
 
 if __name__ == "__main__":

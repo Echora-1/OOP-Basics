@@ -692,8 +692,10 @@ def run_tests() -> None:
 
   # Imported here: tests.test_audit_risk imports helpers from this module.
   from tests.test_audit_risk import run_audit_risk_tests
+  from tests.test_reports import run_report_builder_tests
 
   run_audit_risk_tests()
+  run_report_builder_tests()
 
   print(_colorize("\nAll checks passed!", "green", "bold"))
 
