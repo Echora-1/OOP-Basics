@@ -688,6 +688,7 @@ def run_tests() -> None:
   run_queue_tests()
   run_processor_tests()
   run_ten_transactions_scenario()
+  run_history_and_totals_tests()
 
   # Imported here: tests.test_audit_risk imports helpers from this module.
   from tests.test_audit_risk import run_audit_risk_tests
@@ -2414,6 +2415,149 @@ def run_ten_transactions_scenario() -> None:
       (5, "InsufficientFundsError", 1, False),
   ], failures
   _info(f"[OK] Error log: {len(failures)} entries (1 retried, 2 final)")
+
+
+def run_history_and_totals_tests() -> None:
+  _section("Bank: transaction history")
+  clock = _FakeClock(DAY_TIME)
+  # Risk rules are off: a frozen clock would make every transfer "frequent".
+  bank = Bank("History Bank", clock=clock, risk_rules=())
+  ivan = bank.add_client(_make_client("Ivan", "Sidorov", "+79000000041"), "1111")
+  olga = bank.add_client(_make_client("Olga", "Sidorova", "+79000000042"), "2222")
+  ivan_usd = bank.open_account(BankAccount(owner=ivan, balance=500.0))
+  ivan_rub = bank.open_account(BankAccount(owner=ivan, currency=Currency.RUB))
+  olga_usd = bank.open_account(BankAccount(owner=olga, balance=100.0))
+
+  assert bank.transactions == ()
+  assert bank.get_client_history(olga.client_id) == []
+
+  bank.deposit(ivan_usd.account_id, 50.0)
+  clock.current += timedelta(minutes=1)
+  bank.transfer(ivan_usd.account_id, olga_usd.account_id, 30.0)
+  clock.current += timedelta(minutes=1)
+  bank.transfer(ivan_usd.account_id, ivan_rub.account_id, 10.0)
+  clock.current += timedelta(minutes=1)
+  _assert_raises(
+      InsufficientFundsError,
+      lambda: bank.withdraw(olga_usd.account_id, 1000.0),
+      "rejected withdrawal still raises",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.deposit("UNKNOWN-1", 5.0),
+      "deposit to unknown account",
+  )
+
+  all_types = [(tx.transaction_type, tx.status) for tx in bank.transactions]
+  assert all_types == [
+      (TransactionType.DEPOSIT, TransactionStatus.COMPLETED),
+      (TransactionType.TRANSFER, TransactionStatus.COMPLETED),
+      (TransactionType.TRANSFER, TransactionStatus.COMPLETED),
+      (TransactionType.WITHDRAWAL, TransactionStatus.REJECTED),
+      (TransactionType.DEPOSIT, TransactionStatus.REJECTED),
+  ], all_types
+  _info("[OK] registry keeps completed and rejected transactions in order")
+
+  olga_history = bank.get_client_history(olga.client_id)
+  assert [tx.transaction_type for tx in olga_history] == [
+      TransactionType.TRANSFER,
+      TransactionType.WITHDRAWAL,
+  ], olga_history
+  assert olga_history[0].to_account_id == olga_usd.account_id
+  _info("[OK] incoming transfer is in the receiver's history")
+
+  ivan_history = bank.get_client_history(ivan.client_id)
+  assert len(ivan_history) == 3, ivan_history
+  assert len({tx.transaction_id for tx in ivan_history}) == 3
+  _info("[OK] transfer between own accounts appears once in client history")
+
+  rub_history = bank.get_account_history(f" {ivan_rub.account_id} ")
+  assert [tx.amount for tx in rub_history] == [10.0], rub_history
+  assert olga_history[-1].status == TransactionStatus.REJECTED
+  _info("[OK] account history: incoming only, id normalized")
+
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.get_account_history("UNKNOWN-1"),
+      "history of unknown account",
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.get_client_history("nobody"),
+      "history of unknown client",
+  )
+
+  queued = Transaction(
+      TransactionType.DEPOSIT, 5.0, Currency.USD, to_account_id=olga_usd.account_id, clock=clock
+  )
+  bank.schedule(queued, TransactionPriority.LOW)
+  assert bank.transactions[-1] is queued
+  bank.cancel_scheduled(queued.transaction_id)
+  assert bank.get_account_history(olga_usd.account_id)[-1].status == TransactionStatus.CANCELLED
+  _info("[OK] scheduled and cancelled transactions are in history")
+
+  clash = Transaction(
+      TransactionType.DEPOSIT,
+      5.0,
+      Currency.USD,
+      to_account_id=olga_usd.account_id,
+      clock=clock,
+      transaction_id=queued.transaction_id,
+  )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.schedule(clash),
+      "schedule a different transaction with a registered id",
+  )
+  assert bank.transactions[-1] is queued
+
+  _section("Bank: totals and ranking in one currency")
+  bank = Bank("Totals Bank", clock=_FakeClock(DAY_TIME), risk_rules=())
+  rich_in_rub = bank.add_client(_make_client("Rub", "Holder", "+79000000043"), "3333")
+  usd_only = bank.add_client(_make_client("Usd", "Holder", "+79000000044"), "4444")
+  in_debt = bank.add_client(_make_client("Debt", "Holder", "+79000000045"), "5555")
+  bank.open_account(BankAccount(owner=rich_in_rub, balance=100.0))
+  bank.open_account(BankAccount(owner=rich_in_rub, balance=77_500.0, currency=Currency.RUB))
+  bank.open_account(BankAccount(owner=usd_only, balance=600.0))
+  debt_account = bank.open_account(
+      PremiumAccount(owner=in_debt, overdraft_limit=100.0, fixed_fee=1.5)
+  )
+  bank.withdraw(debt_account.account_id, 48.5)
+  assert debt_account.balance == -50.0, debt_account.balance
+  closed = bank.open_account(BankAccount(owner=usd_only, balance=10_000.0))
+  bank.close_account(closed.account_id)
+
+  by_currency = bank.get_clients_ranking()
+  assert [(c, total) for c, total in by_currency] == [
+      (usd_only, 600.0),
+      (rich_in_rub, 100.0),
+      (in_debt, -50.0),
+  ], by_currency
+  converted = bank.get_clients_ranking_in("usd")
+  assert [(c, total) for c, total in converted] == [
+      (rich_in_rub, 1100.0),
+      (usd_only, 600.0),
+      (in_debt, -50.0),
+  ], converted
+  assert bank.get_clients_ranking_in(Currency.USD, limit=1) == [(rich_in_rub, 1100.0)]
+  _info("[OK] converted ranking counts every currency; per-currency ranking unchanged")
+
+  assert bank.get_total_balance_in() == 1650.0, bank.get_total_balance_in()
+  # USD 100 + 600 - 50 = 650 -> 50 375 RUB, plus 77 500 RUB.
+  assert bank.get_total_balance_in("RUB") == 127_875.0, bank.get_total_balance_in("RUB")
+  _info("[OK] total balance converted; closed accounts excluded; overdraft subtracts")
+
+  for bad_limit in [0, -1, 1.5, True]:
+    _assert_raises(
+        InvalidOperationError,
+        lambda lim=bad_limit: bank.get_clients_ranking_in(limit=lim),
+        f"get_clients_ranking_in limit={bad_limit!r}",
+    )
+  _assert_raises(
+      InvalidOperationError,
+      lambda: bank.get_total_balance_in("GBP"),
+      "get_total_balance_in unsupported currency",
+  )
 
 
 if __name__ == "__main__":

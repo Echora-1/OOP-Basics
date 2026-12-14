@@ -1,3 +1,4 @@
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -81,6 +82,10 @@ class Bank:
     self._accounts: dict[str, BankAccount] = {}
     self._failed_login_attempts: dict[str, int] = {}
     self._client_pins: dict[str, str] = {}
+    # Every transaction the bank created or scheduled, in creation order.
+    # The audit log files a transfer under the sender only, so it cannot
+    # answer "what reached this account"; the registry can.
+    self._transactions: dict[str, Transaction] = {}
     # One log for the whole bank: the processor writes to the same instance.
     self._audit_log = (
       AuditLog(clock=clock)
@@ -111,6 +116,11 @@ class Bank:
   def audit_log(self) -> AuditLogView:
     # Read-only: writing is reserved for the bank and its processor.
     return AuditLogView(self._audit_log)
+
+  @property
+  def transactions(self) -> tuple[Transaction, ...]:
+    # A tuple: callers read the registry, only the bank adds to it.
+    return tuple(self._transactions.values())
 
   @property
   def suspicious_events(self) -> list[SuspiciousActivity]:
@@ -251,7 +261,7 @@ class Bank:
   def deposit(self, account_id: str, amount: float) -> BankAccount:
     normalized_account_id = _normalize_non_empty_str(account_id, "account_id")
 
-    self._processor.process(
+    self._process(
       Transaction(
         TransactionType.DEPOSIT,
         amount,
@@ -265,7 +275,7 @@ class Bank:
   def withdraw(self, account_id: str, amount: float) -> BankAccount:
     normalized_account_id = _normalize_non_empty_str(account_id, "account_id")
 
-    self._processor.process(
+    self._process(
       Transaction(
         TransactionType.WITHDRAWAL,
         amount,
@@ -284,7 +294,7 @@ class Bank:
   ) -> tuple[BankAccount, BankAccount]:
     normalized_from_account_id = _normalize_non_empty_str(from_account_id, "from_account_id")
     normalized_to_account_id = _normalize_non_empty_str(to_account_id, "to_account_id")
-    self._processor.process(
+    self._process(
       Transaction(
         TransactionType.TRANSFER,
         amount,
@@ -309,7 +319,7 @@ class Bank:
       external_account_id, "external_account_id"
     )
 
-    return self._processor.process(
+    return self._process(
       Transaction(
         TransactionType.EXTERNAL_TRANSFER,
         amount,
@@ -326,13 +336,50 @@ class Bank:
     priority: TransactionPriority | str = TransactionPriority.MEDIUM,
     scheduled_at: datetime | str | None = None,
   ) -> Transaction:
-    return self._processor.schedule(transaction, priority, scheduled_at)
+    self._ensure_not_registered_elsewhere(transaction)
+    self._processor.schedule(transaction, priority, scheduled_at)
+    self._transactions[transaction.transaction_id] = transaction
+    return transaction
 
   def cancel_scheduled(self, transaction_id: str) -> None:
     self._processor.cancel(transaction_id)
 
   def process_scheduled(self) -> list[Transaction]:
     return self._processor.process_scheduled()
+
+  def _process(self, transaction: Transaction) -> Transaction:
+    # Registered before processing: a rejected transaction is history too.
+    self._transactions[transaction.transaction_id] = transaction
+    return self._processor.process(transaction)
+
+  def _ensure_not_registered_elsewhere(self, transaction: Transaction) -> None:
+    _ensure_instance(transaction, Transaction, "transaction")
+    known = self._transactions.get(transaction.transaction_id)
+    if known is not None and known is not transaction:
+      raise InvalidOperationError(
+        f"Another transaction with id '{transaction.transaction_id}' is already registered."
+      )
+
+  def get_account_history(self, account_id: str) -> list[Transaction]:
+    """Transactions where the account is the sender or the receiver, oldest first.
+    Includes rejected and cancelled ones."""
+    account = self.get_account(_normalize_non_empty_str(account_id, "account_id"))
+    return self._history_for({account.account_id})
+
+  def get_client_history(self, client_id: str) -> list[Transaction]:
+    """Transactions touching any account of the client, oldest first.
+    A transfer between two own accounts appears once."""
+    client = self.get_client(_normalize_non_empty_str(client_id, "client_id"))
+    return self._history_for(set(client.account_ids))
+
+  def _history_for(self, account_ids: set[str]) -> list[Transaction]:
+    history = [
+      tx
+      for tx in self._transactions.values()
+      if tx.from_account_id in account_ids or tx.to_account_id in account_ids
+    ]
+    # sorted() is stable: equal timestamps keep the registration order.
+    return sorted(history, key=lambda tx: tx.created_at)
 
   def _get_investment_account(self, account_id: str, action: str) -> InvestmentAccount:
     account = self.get_operable_account(account_id, action)
@@ -478,18 +525,50 @@ class Bank:
   def get_total_balance(self) -> dict[Currency, float]:
     return self._sum_by_currency(list(self._accounts.values()))
 
+  def get_total_balance_in(self, currency: Currency | str = Currency.USD) -> float:
+    """All open and frozen balances converted to one currency."""
+    target_currency = _coerce_enum(currency, Currency, "currency")
+    return self._convert_totals(self.get_total_balance(), target_currency)
+
   def get_clients_ranking(
     self,
     currency: Currency | str = Currency.USD,
     limit: int | None = None,
   ) -> list[tuple[Client, float]]:
+    """Ranking by the accounts held in this currency only."""
     target_currency = _coerce_enum(currency, Currency, "currency")
+    return self._rank_clients(
+      lambda client: self._client_totals(client).get(target_currency, 0.0), limit
+    )
+
+  def get_clients_ranking_in(
+    self,
+    currency: Currency | str = Currency.USD,
+    limit: int | None = None,
+  ) -> list[tuple[Client, float]]:
+    """Ranking by all accounts of each client converted to one currency."""
+    target_currency = _coerce_enum(currency, Currency, "currency")
+    return self._rank_clients(
+      lambda client: self._convert_totals(self._client_totals(client), target_currency), limit
+    )
+
+  def _rank_clients(
+    self, total_of: Callable[[Client], float], limit: int | None
+  ) -> list[tuple[Client, float]]:
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
       raise InvalidOperationError("limit must be a positive int or None.")
 
-    ranking = [
-      (client, self._client_totals(client).get(target_currency, 0.0))
-      for client in self._clients.values()
-    ]
+    ranking = [(client, total_of(client)) for client in self._clients.values()]
     ranking.sort(key=lambda item: (-item[1], item[0].full_name))
     return ranking if limit is None else ranking[:limit]
+
+  def _convert_totals(self, totals: dict[Currency, float], currency: Currency) -> float:
+    # convert() rejects negative amounts, but a premium overdraft makes a total
+    # negative: convert the absolute value and put the sign back.
+    return round(
+      sum(
+        math.copysign(self._converter.convert(abs(amount), source, currency), amount)
+        for source, amount in totals.items()
+      ),
+      2,
+    )
