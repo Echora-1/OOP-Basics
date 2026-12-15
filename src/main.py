@@ -239,6 +239,12 @@ def simulate_suspicious(bank: Bank, clock: DemoClock) -> None:
     "Анна переводит 200 USD на новый счёт",
     lambda: bank.transfer("ACC-03", "ACC-14", 200),
   )
+  attempt(
+    bank,
+    clock,
+    "Олег переводит 12 000 USD на новый счёт (крупная сумма + новый счёт)",
+    lambda: bank.transfer("ACC-05", "ACC-14", 12_000),
+  )
 
   subsection("Серия пополнений Елены каждые 30 секунд")
   for i in range(1, 8):
@@ -253,20 +259,12 @@ def simulate_suspicious(bank: Bank, clock: DemoClock) -> None:
 
 def simulate_night(bank: Bank, clock: DemoClock) -> None:
   clock.now = NIGHT
-  section(f"5. НОЧНЫЕ ОПЕРАЦИИ  ({clock():%d.%m.%Y %H:%M})")
-  attempt(bank, clock, "Пётр снимает 100 USD (ночь)", lambda: bank.withdraw("ACC-01", 100))
-  attempt(
-    bank,
-    clock,
-    "Олег переводит 12 000 USD (ночь + крупная сумма)",
-    lambda: bank.transfer("ACC-05", "ACC-03", 12_000),
-  )
-  attempt(
-    bank,
-    clock,
-    "Мария переводит на новый счёт (ночь + новый счёт)",
-    lambda: bank.transfer("ACC-08", "ACC-14", 5_000),
-  )
+  section(f"5. НОЧНЫЕ ОПЕРАЦИИ: с 00:00 до 05:00 запрещены  ({clock():%d.%m.%Y %H:%M})")
+  attempt(bank, clock, "Пётр снимает 100 USD", lambda: bank.withdraw("ACC-01", 100))
+  attempt(bank, clock, "Мария переводит 5 000 RUB", lambda: bank.transfer("ACC-08", "ACC-07", 5000))
+  bank.schedule(Transaction("DEPOSIT", 50, "USD", to_account_id="ACC-03", clock=clock))
+  for transaction in bank.process_scheduled():
+    print(f"из очереди: {describe_transaction(transaction)}")
 
 
 def simulate_queue(bank: Bank, clock: DemoClock) -> None:

@@ -47,13 +47,17 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def _scenario() -> tuple[Bank, _FakeClock]:
-  """Anna: USD, EUR and savings accounts; Boris: a premium account in overdraft.
+  """Anna: USD, EUR and savings accounts; Boris: a premium account in overdraft
+  and an empty account opened on the last morning.
 
   Expected balances at REPORT_TIME:
     A-USD 1000 + 200 - 100 - 100                  = 1000.00 USD
     A-EUR 500 + 100 USD * 0.86                    =  586.00 EUR (681.40 USD)
     A-SAV (2000 + 15000) + 0.5% interest          = 17085.00 USD
     B-PRE 300 + 100 - (700 + 1.5 fee) + 50        = -251.50 USD
+    B-NEW                                         =    0.00 USD
+  Rejected: a withdrawal without funds, a night withdrawal (night ban) and a
+  large transfer to B-NEW (large amount + new account = HIGH risk).
   """
   clock = _FakeClock(OPENED)
   bank = Bank("Report Bank", clock=clock)
@@ -83,9 +87,10 @@ def _scenario() -> tuple[Bank, _FakeClock]:
   step(lambda: bank.apply_monthly_interest("A-SAV"))
 
   clock.current = NIGHT
-  step(lambda: bank.transfer("A-SAV", "B-PRE", 12_000.0))  # large + night: HIGH, blocked
+  step(lambda: bank.withdraw("A-USD", 10.0))  # night ban: rejected, not risk-assessed
 
   clock.current = MORNING
+  bank.open_account(BankAccount(boris, "B-NEW"))
   bank.schedule(
     Transaction(TransactionType.DEPOSIT, 50.0, Currency.USD, to_account_id="B-PRE", clock=clock),
     TransactionPriority.HIGH,
@@ -93,6 +98,7 @@ def _scenario() -> tuple[Bank, _FakeClock]:
   bank.process_scheduled()
   for pin in ("0000", "0001", "0002"):
     step(lambda pin=pin: bank.authenticate_client(boris.client_id, pin))
+  step(lambda: bank.transfer("A-SAV", "B-NEW", 12_000.0))  # large + new account: HIGH
 
   clock.current = REPORT_TIME
   return bank, clock
@@ -156,8 +162,8 @@ def run_report_content_tests() -> None:
   assert [a.account_id for a in client.accounts] == ["A-USD", "A-EUR", "A-SAV"]
   eur = client.accounts[1]
   assert (eur.balance, eur.currency, eur.balance_converted) == (586.0, "EUR", 681.4), eur
-  assert len(client.transactions) == 6, client.transactions
-  assert [tx.status for tx in client.transactions].count("REJECTED") == 2
+  assert len(client.transactions) == 7, client.transactions
+  assert [tx.status for tx in client.transactions].count("REJECTED") == 3
   assert len(client.balance_history) == 4 + 2 + 3
   assert client.risk.risk_level == RiskLevel.HIGH
   assert (client.risk.flagged, client.risk.blocked) == (2, 1), client.risk
@@ -172,14 +178,15 @@ def run_report_content_tests() -> None:
     400.0,
     -301.5,
     -251.5,
+    0.0,
   ]
-  assert [tx.to_account_id for tx in boris.transactions].count("B-PRE") == 3
+  assert [tx.to_account_id for tx in boris.transactions] == ["B-PRE", None, "B-PRE", "B-NEW"]
   _info("[OK] incoming transfers and the queued deposit are in the receiver's report")
 
   bank_report = builder.bank_report(top=1)
   assert isinstance(bank_report, BankReport)
   assert bank_report.total_balance == 18514.9, bank_report.total_balance
-  assert bank_report.clients_count == 2 and len(bank_report.accounts) == 4
+  assert bank_report.clients_count == 2 and len(bank_report.accounts) == 5
   assert [(line.full_name, line.total) for line in bank_report.top_clients] == [
     ("Smirnova Anna", 18766.4)
   ]
@@ -190,8 +197,8 @@ def run_report_content_tests() -> None:
     ("EUR", 586.0, 681.4),
     ("USD", 17833.5, 17833.5),
   ], bank_report.balance_by_currency
-  assert bank_report.transactions_by_status == (("COMPLETED", 6), ("REJECTED", 2))
-  assert bank_report.errors.rejected == 2 and bank_report.errors.blocked_by_risk == 1
+  assert bank_report.transactions_by_status == (("COMPLETED", 6), ("REJECTED", 3))
+  assert bank_report.errors.rejected == 3 and bank_report.errors.blocked_by_risk == 1
   _info("[OK] bank report: totals, top clients, by currency, statuses, error stats")
 
   for bad_top in [0, -1, 1.5, True]:
@@ -205,14 +212,17 @@ def run_report_content_tests() -> None:
   assert isinstance(risk, RiskReport)
   assert len(risk.operations) == 3 and risk.blocked == 1
   assert risk.by_level == (("MEDIUM", 2), ("HIGH", 1)), risk.by_level
-  assert risk.by_rule == (("large_amount", 3), ("night_time", 1)), risk.by_rule
+  assert risk.by_rule == (("large_amount", 3), ("new_account_transfer", 1)), risk.by_rule
   assert [profile.client_id for profile in risk.clients] == [anna_id]
-  assert [incident.action for incident in risk.security_incidents] == ["authenticate_client"]
+  assert [incident.action for incident in risk.security_incidents] == [
+    "withdrawal",  # the night ban
+    "authenticate_client",  # PIN lockout
+  ]
   _info("[OK] risk report: operations, levels, rules, risky clients, incidents")
 
   night_only = builder.risk_report(since=NIGHT - timedelta(hours=1))
   assert [op.operation for op in night_only.operations] == ["transfer"]
-  assert len(night_only.security_incidents) == 1
+  assert len(night_only.security_incidents) == 2
   _info("[OK] risk report period filter")
 
   text = client.to_text()
@@ -253,7 +263,7 @@ def run_export_tests() -> None:
     _info("[OK] client JSON: type, ISO dates, enum names, nested tables; folders created")
 
     risk_data = json.loads(builder.export_to_json(risk, f"{tmp}/risk.json").read_text("utf-8"))
-    assert risk_data["operations"][-1]["rules"] == ["large_amount", "night_time"]
+    assert risk_data["operations"][-1]["rules"] == ["large_amount", "new_account_transfer"]
     assert risk_data["since"] is None
     _info("[OK] risk JSON keeps lists as lists")
 
@@ -261,14 +271,14 @@ def run_export_tests() -> None:
       reader = csv.DictReader(file)
       rows = list(reader)
     assert reader.fieldnames == [f.name for f in fields(TransactionLine)]
-    assert len(rows) == 6
+    assert len(rows) == 7
     assert rows[0]["transaction_type"] == "DEPOSIT" and rows[0]["from_account_id"] == ""
     assert rows[0]["failure_reason"] == ""
     _info("[OK] client CSV: transactions table, empty cells for None")
 
     with builder.export_to_csv(risk, Path(tmp) / "risk.csv").open(encoding="utf-8") as file:
       risk_rows = list(csv.DictReader(file))
-    assert risk_rows[-1]["rules"] == "large_amount; night_time"
+    assert risk_rows[-1]["rules"] == "large_amount; new_account_transfer"
     assert risk_rows[-1]["risk_level"] == "HIGH"
     _info("[OK] risk CSV: lists joined with '; '")
 
@@ -279,6 +289,7 @@ def run_export_tests() -> None:
         "A-EUR",
         "A-SAV",
         "B-PRE",
+        "B-NEW",
       ]
     _info("[OK] bank CSV: accounts table")
 

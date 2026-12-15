@@ -377,9 +377,11 @@ class NightTimeRule:
     )
 
 
+# NightTimeRule is not a default: the bank bans money operations at night
+# before the risk check, so the rule could never fire. It stays available for
+# a bank configured without the ban, via risk_rules=.
 DEFAULT_RULES: tuple[RiskRule, ...] = (
   LargeAmountRule(),
   HighFrequencyRule(),
   NewAccountTransferRule(),
-  NightTimeRule(),
 )

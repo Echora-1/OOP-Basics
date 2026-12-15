@@ -171,6 +171,14 @@ class TransactionProcessor:
       )
 
   def _execute(self, transaction: Transaction) -> float:
+    # The night ban comes first and is unconditional: a night operation is
+    # rejected whatever its risk score, so it is not assessed at all.
+    account_id, client_id = self._parties(transaction)
+    self._bank.ensure_operating_hours(
+      action=transaction.transaction_type.value.lower(),
+      client_id=client_id,
+      account_id=account_id,
+    )
     assessment = self._risk_analyzer.assess(transaction)
     self._log_risk(transaction, assessment)
     if assessment.level == RiskLevel.HIGH:
@@ -264,8 +272,7 @@ class TransactionProcessor:
       AuditLevel.CRITICAL if assessment.level == RiskLevel.HIGH else AuditLevel.WARNING,
       AuditCategory.RISK,
       transaction.transaction_type.value.lower(),
-      f"Risk {assessment.level.name} ({assessment.score} points): "
-      + " ".join(assessment.reasons),
+      f"Risk {assessment.level.name} ({assessment.score} points): " + " ".join(assessment.reasons),
       client_id=client_id,
       account_id=account_id,
       transaction_id=transaction.transaction_id,
@@ -352,7 +359,7 @@ class TransactionProcessor:
 
   def _get_account_for(self, account_id: str, action: str) -> BankAccount:
     """Bank rules for the account that starts the operation: lookup and
-    blocked client. The night window is now a risk rule, not a ban."""
+    blocked client. The night ban is checked earlier, in _execute."""
     return self._bank.get_operable_account(account_id, action)
 
   @staticmethod

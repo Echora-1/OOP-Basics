@@ -272,8 +272,9 @@ def run_risk_rule_tests() -> None:
   signal = rule.evaluate(transfer, _context(now=NOON.replace(hour=3)))
   assert signal is not None and "03:00" in signal.reason
   _info(f"[OK] {signal.reason}")
+  # Not a default: the bank bans money operations at night before the risk check.
   assert [type(r) for r in DEFAULT_RULES] == [
-    LargeAmountRule, HighFrequencyRule, NewAccountTransferRule, NightTimeRule
+    LargeAmountRule, HighFrequencyRule, NewAccountTransferRule
   ]
 
 
@@ -408,8 +409,6 @@ def run_suspicious_transactions_tests() -> None:
   bank.transfer(main.account_id, savings.account_id, 15_000.0)              # large amount
   clock.current = NOON + timedelta(hours=1)
   bank.transfer(main.account_id, fresh.account_id, 10.0)                    # new account
-  clock.current = datetime(2026, 6, 16, 3, 0)
-  bank.deposit(main.account_id, 10.0)                                       # night
   clock.current = datetime(2026, 6, 16, 12, 0)
   for _ in range(5):
     bank.deposit(savings.account_id, 1.0)
@@ -419,30 +418,30 @@ def run_suspicious_transactions_tests() -> None:
   assert [(op.risk_level, op.rules, op.blocked) for op in operations] == [
     (RiskLevel.MEDIUM, ("large_amount",), False),
     (RiskLevel.MEDIUM, ("new_account_transfer",), False),
-    (RiskLevel.MEDIUM, ("night_time",), False),
     (RiskLevel.MEDIUM, ("high_frequency",), False),
   ], operations
   assert bank.processing_failures == [], "MEDIUM operations are not rejected"
   _info(f"[OK] {len(operations)} operations flagged MEDIUM and completed")
 
   _section("Suspicious transactions: two signals are HIGH and blocked")
-  clock.current = datetime(2026, 6, 17, 3, 0)
-  for label, operation, accounts in [
-    (
-      "night + large amount",
-      lambda: bank.transfer(main.account_id, savings.account_id, 20_000.0),
-      (main, savings),
-    ),
-    (
-      "night + new account",
-      lambda: bank.transfer(main.account_id, fresh.account_id, 5.0),
-      (main, fresh),
-    ),
-  ]:
-    _assert_unchanged(RiskBlockedError, operation, label, *accounts)
+  clock.current = datetime(2026, 6, 17, 12, 0)
+  _assert_unchanged(
+    RiskBlockedError,
+    lambda: bank.transfer(main.account_id, fresh.account_id, 20_000.0),
+    "large amount + new account",
+    main, fresh,
+  )
+  for _ in range(5):
+    bank.deposit(savings.account_id, 1.0)
+  _assert_unchanged(
+    RiskBlockedError,
+    lambda: bank.transfer(main.account_id, savings.account_id, 20_000.0),
+    "large amount + high frequency",
+    main, savings,
+  )
   blocked = AuditReporter(bank.audit_log).suspicious_operations(min_level=RiskLevel.HIGH)
   assert [op.rules for op in blocked] == [
-    ("large_amount", "night_time"), ("new_account_transfer", "night_time")
+    ("large_amount", "new_account_transfer"), ("large_amount", "high_frequency")
   ], blocked
   failures = bank.processing_failures
   assert [f.error_type for f in failures] == ["RiskBlockedError"] * 2
@@ -463,9 +462,9 @@ def run_suspicious_transactions_tests() -> None:
 
   _section("Suspicious transactions: the risk check also runs for the queue")
   bank, clock, client, main, savings = _risk_bank()
-  clock.current = datetime(2026, 6, 16, 3, 0)
+  fresh = bank.open_account(BankAccount(owner=client, balance=0.0))
   queued = bank.schedule(
-    Transaction("transfer", 20_000, "USD", main.account_id, savings.account_id, clock=clock)
+    Transaction("transfer", 20_000, "USD", main.account_id, fresh.account_id, clock=clock)
   )
   assert bank.process_scheduled() == [queued]
   assert queued.status == TransactionStatus.REJECTED
@@ -506,12 +505,12 @@ def run_report_tests() -> None:
   bank.process_scheduled()                                                  # attempt 1 fails
   clock.current = NOON + timedelta(minutes=1)
   bank.process_scheduled()                                                  # retry succeeds
-  clock.current = datetime(2026, 6, 16, 3, 0)
-  bank.deposit(bob_main.account_id, 1.0)                                    # MEDIUM night
+  clock.current = datetime(2026, 6, 16, 12, 0)
+  bank.transfer(bob_main.account_id, bob_fresh.account_id, 5.0)             # MEDIUM new account
   _assert_raises(
     RiskBlockedError,
-    lambda: bank.transfer(bob_main.account_id, bob_fresh.account_id, 5.0),  # HIGH
-    "night transfer to a new account",
+    lambda: bank.transfer(bob_main.account_id, bob_fresh.account_id, 15_000.0),  # HIGH
+    "large transfer to a new account",
   )
   for _ in range(3):
     _assert_raises(
@@ -524,7 +523,7 @@ def run_report_tests() -> None:
   suspicious = reporter.suspicious_operations()
   assert [(op.operation, op.risk_level, op.blocked) for op in suspicious] == [
     ("transfer", RiskLevel.MEDIUM, False),
-    ("deposit", RiskLevel.MEDIUM, False),
+    ("transfer", RiskLevel.MEDIUM, False),
     ("transfer", RiskLevel.HIGH, True),
   ], suspicious
   assert suspicious[0].amount == 15_000.0 and suspicious[0].currency == "USD"
@@ -539,7 +538,7 @@ def run_report_tests() -> None:
   assert (bob_profile.completed, bob_profile.rejected, bob_profile.total_operations) == (2, 2, 4)
   assert (bob_profile.flagged, bob_profile.blocked) == (1, 1)
   assert bob_profile.security_incidents == 1, "PIN lockout"
-  assert bob_profile.top_rules == (("night_time", 2), ("new_account_transfer", 1))
+  assert bob_profile.top_rules == (("new_account_transfer", 2), ("large_amount", 1))
   assert bob_profile.risk_level == RiskLevel.HIGH
   ann_profile = reporter.client_risk_profile(ann.client_id)
   assert (ann_profile.completed, ann_profile.rejected, ann_profile.risk_level) == (
